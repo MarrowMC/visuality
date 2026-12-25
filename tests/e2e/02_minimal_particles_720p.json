@@ -1,8 +1,8 @@
 {
   "version": 1,
-  "id": "02_config_ultrawide_3440x1440",
-  "title": "Visuality Ultrawide 3440x1440 (guiScale 3): Config Screen & Shiny Particles",
-  "description": "Verifies Visuality 3D VFX rendering and the native 4-tab kit_vanilla config screen at 3440x1440 (guiScale 3) with zero clipping or projection drift.",
+  "id": "02_minimal_particles_720p",
+  "title": "Visuality Options.particles = MINIMAL Gate (720p)",
+  "description": "Verifies CLIENT_OPT_PARTICLES = 2 (MINIMAL) suppresses all Visuality triggers (shiny blocks, shiny armor, charged creeper, rain water circles, and hit particles) on standalone MC 26.4.1.",
   "mods": [
     "visuality"
   ],
@@ -14,6 +14,7 @@
   "allow_log_patterns": [
     "Failed to fetch user properties",
     "Failed to fetch Realms feature flags",
+    "Couldn't connect to realms",
     "loader_get_json: Failed to open JSON file",
     "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=ErrorResponse[path=/player/attributes",
     "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=null]",
@@ -21,16 +22,18 @@
     "Command failed (result=0): /time set ",
     "Command failed (result=0): /difficulty ",
     "Command failed (result=0): /clear @p",
-    "Command failed (result=0): /kill @e[type=!minecraft:player]",
-    "Command failed (result=0): fill "
+    "Command failed (result=0): /kill @e[",
+    "Command failed (result=0): /tp @e[",
+    "Command failed (result=0): fill ",
+    "Command failed (result=0): /weather "
   ],
   "seed": "0x6D6172726F77",
   "seed_u64": 120265299357559,
   "viewport": [
-    3440,
-    1440
+    1280,
+    720
   ],
-  "gui_scale": 3,
+  "gui_scale": 2,
   "env": {
     "ALSOFT_DRIVERS": "null"
   },
@@ -39,23 +42,24 @@
     "tutorialStep": "none",
     "narrator": 0,
     "soundCategory_master": 0,
-    "guiScale": 3,
-    "overrideWidth": 3440,
-    "overrideHeight": 1440,
+    "guiScale": 2,
+    "overrideWidth": 1280,
+    "overrideHeight": 720,
     "renderClouds": "false",
-    "graphicsMode": 1,
+    "graphicsPreset": "custom",
     "bobView": false,
     "fov": 70,
     "gamma": 0.5,
-    "pauseOnLostFocus": false
+    "pauseOnLostFocus": false,
+    "particles": 2
   },
   "world": {
-    "name": "visuality_e2e_uw",
+    "name": "visuality_minimal_720p",
     "preset": "superflat",
     "mode": "creative",
     "cheats": true,
     "time": 6000,
-    "weather": "clear"
+    "weather": "rain"
   },
   "preamble": [
     {
@@ -95,23 +99,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/time set 6000"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/weather clear 1000000"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/gamemode creative @p"
+        "text": "/weather rain 1000000"
       }
     },
     {
@@ -121,7 +109,7 @@
         "type": "fill_blocks",
         "min": [
           -8,
-          63,
+          62,
           -8
         ],
         "max": [
@@ -138,16 +126,34 @@
       "body": {
         "type": "fill_blocks",
         "min": [
-          -8,
-          64,
-          -8
+          -6,
+          63,
+          -6
         ],
         "max": [
-          8,
-          72,
-          8
+          6,
+          63,
+          2
         ],
-        "id": "minecraft:air"
+        "id": "minecraft:water"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -1,
+          63,
+          -1
+        ],
+        "max": [
+          1,
+          63,
+          0
+        ],
+        "id": "minecraft:polished_deepslate"
       }
     },
     {
@@ -190,14 +196,46 @@
       "method": "POST",
       "path": "/act",
       "body": {
+        "type": "cmd",
+        "text": "/summon minecraft:creeper -1.5 64 3.5 {powered:1b,NoAI:1b,Silent:1b}"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/summon minecraft:armor_stand 1.5 64 3.5 {NoGravity:1b,Tags:[\"vis_m\"]}"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @e[tag=vis_m,limit=1] armor.head with minecraft:diamond_helmet"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @e[tag=vis_m,limit=1] armor.chest with minecraft:diamond_chestplate"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
         "type": "teleport",
         "pos": [
           0,
           64,
-          0
+          -0.2
         ],
         "yaw": 0,
-        "pitch": 4,
+        "pitch": 12,
         "dim": 0
       }
     },
@@ -205,7 +243,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 15
+        "ticks": 10
       }
     }
   ],
@@ -228,22 +266,15 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 25
+        "ticks": 35
       }
     },
     {
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "ticks": 35
       }
-    },
-    {
-      "method": "GET",
-      "path": "/screenshot?stage=final",
-      "expect_status": 200,
-      "expect_content_type": "image/png",
-      "save": "10_shiny_ultrawide_1440p.png"
     },
     {
       "method": "POST",
@@ -266,7 +297,7 @@
       "path": "/act",
       "body": {
         "type": "type_text",
-        "text": "/visuality"
+        "text": "/visuality status"
       }
     },
     {
@@ -289,55 +320,6 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 4
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "frames": 4
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "ticks": 4
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "frames": 6
-      }
-    },
-    {
-      "type": "tree_has",
-      "id": "mod:visuality/visuality.cfg.panel",
-      "nonzero_bounds": true
-    },
-    {
-      "method": "GET",
-      "path": "/screenshot?stage=final",
-      "expect_status": 200,
-      "expect_content_type": "image/png",
-      "save": "11_cfg_general_ultrawide_1440p.png"
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "key",
-        "key": "Escape",
-        "action": "tap"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
         "ticks": 3
       }
     },
@@ -345,15 +327,22 @@
       "method": "POST",
       "path": "/wait",
       "body": {
+        "frames": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
         "frames": 4
       }
     },
     {
-      "type": "wait_state",
-      "field": "client.screen_class",
-      "value": null,
-      "timeout_ms": 5000,
-      "poll_ms": 50
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "28_options_minimal_720p.png"
     }
   ],
   "assertions": [

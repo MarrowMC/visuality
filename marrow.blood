@@ -8,8 +8,24 @@ Mod {
     sdk: "^0.3.7"
     mc: ["26.4.1"]
     license: "MIT"
-    authors: ["MarrowMC", "PinkGoosik (upstream)"]
+    description: "Little visual improvements by adding a bunch of new particles: crystal and armor sparkles, hit particles, slime blobs, charged creeper sparks, soul wisps, and rain water circles. Unofficial Marrow port of PinkGoosik/visuality (v0.8.0+26.4)."
+    icon: "assets/visuality/icon.png"
     repo: "https://github.com/MarrowMC/visuality"
+    homepage: "https://github.com/MarrowMC/visuality"
+    issues: "https://github.com/MarrowMC/visuality/issues"
+    authors: ["MarrowMC", "PinkGoosik (upstream)"]
+    contributors: [
+        Credit { name: "MarrowMC (unofficial port)", role: "Author", homepage: "https://github.com/MarrowMC/visuality" },
+        Credit { name: "PinkGoosik / Alexey Belyaev (upstream)", role: "Author", homepage: "https://github.com/PinkGoosik/visuality" }
+    ]
+    links: [
+        Link { key: "modmenu.modrinth", url: "https://modrinth.com/mod/visuality" },
+        Link { key: "modmenu.curseforge", url: "https://www.curseforge.com/minecraft/mc-mods/visuality" },
+        Link { key: "modmenu.discord", url: "https://discord.gg/DcemWeskeZ" }
+    ]
+    has_config_screen: true
+    update_checker: true
+    namespaces: ["visuality"]
     caps: [.Render, .WorldRead, .Input, .Hud, .Assets, .Save]
     hooks: [
         .Init,
@@ -18,7 +34,32 @@ Mod {
         .WorldRenderInstanced,
         .Hud2d,
         .ConfigReload,
-        .ClientCommand
+        .ClientCommand,
+        .ScreenLifecycle
+    ]
+    commands: [
+        Command {
+            name: "visuality"
+            side: .Client
+            executable: true
+            children: [
+                "config",
+                "reload",
+                "reset",
+                "status",
+                Literal {
+                    name: "toggle"
+                    children: [
+                        Arg {
+                            name: "option"
+                            kind: .Word
+                            executable: true
+                            suggestions: ["slime", "charge", "soul", "water", "waterColored", "hit", "armor", "blocks"]
+                        }
+                    ]
+                }
+            ]
+        }
     ]
     deps: []
 }

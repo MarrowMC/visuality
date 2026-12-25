@@ -12,7 +12,7 @@ pub struct HitEntry {
     /// `xxh64("ns:path", 0)` of the `ParticleType`.
     pub particle_hash: u64
     /// Built-in `ParticleKind` when `particle_hash` is one of Visuality's 13 particles;
-    /// `.None` for external vanilla or modded `SimpleParticleType`s (requires `GAP-VIS-02`).
+    /// `.None` for external vanilla or modded `SimpleParticleType`s (spawned via `Gpu.spawn_client_particle`).
     pub builtin: Option<ParticleKind>
 }
 
@@ -168,9 +168,57 @@ pub fn CompiledRegistries.reload(mut r: CompiledRegistries, cfg: Config) {
     r.shiny_blocks.reload(cfg.shiny_block_entries.view_of())
 }
 
+/// Loads all published `minecraft:particle_type` hashes via `Data.registry_ids`.
+/// Returns `true` when the host registry was available and non-empty.
+pub fn load_known_particle_hashes(reg_hash: u64, mut out: Vec<u64>) -> bool needs { marrow.Data } {
+    let probe: [u8; 0] = []
+    let need: i64 = marrow.Data.registry_ids(reg_hash, mut probe)
+    if need <= 0i64 || need > 262_144i64 {
+        return false
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let got: i64 = marrow.Data.registry_ids(reg_hash, mut buf)
+    if got <= 0i64 || got > need {
+        return false
+    }
+    let n: u64 = got.to_u64()
+    out.clear()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || buf[i] == '\n' {
+            if i > start {
+                let end: u64 = if buf[i - 1u64] == '\r' { i - 1u64 } else { i }
+                if end > start {
+                    let s_opt: Option<str> = try {
+                        .Some(std.text.from_utf8_slice(buf.view_of()[start..end])?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                    if s_opt is .Some(id) {
+                        out.push(prim.id_hash_full(id))
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.len() > 0u64
+}
+
+/// Returns `true` when `particle_hash` is present in `known` (or when `known` is empty, i.e. not yet published).
+@budget(max_heap_allocs: 0)
+pub fn is_known_particle_hash(known: [u64], particle_hash: u64) -> bool {
+    if known.len() == 0u64 {
+        return true
+    }
+    contains_u64(known, particle_hash)
+}
+
 /// `BlockClass` bit: state is `air`, `cave_air`, or `void_air`.
 pub const BCLS_AIR: u8 = 1u8 << 0u8
-/// `BlockClass` bit: state occludes and is a full 1x1x1 cube (`isSolidRender` approximation until `BLOCK_SOLID_RENDER`).
+/// `BlockClass` bit: `BlockStateBase.isSolidRender()` (`marrow.BLOCK_SOLID_RENDER`).
 pub const BCLS_SOLID_RENDER: u8 = 1u8 << 1u8
 /// `BlockClass` bit: state matches `ShinyBlockRegistry`.
 pub const BCLS_SHINY: u8 = 1u8 << 2u8
@@ -331,8 +379,11 @@ pub fn classify_block_state(
     if got_f > 0u32 && (out_f[0u64].flags & marrow.BLOCK_KNOWN) != 0u32 {
         let bf: u32 = out_f[0u64].flags
         flags = flags | BCLS_KNOWN
-        if (bf & marrow.BLOCK_OCCLUDES) != 0u32 && (bf & marrow.BLOCK_FULL_CUBE) != 0u32 {
+        if (bf & marrow.BLOCK_SOLID_RENDER) != 0u32 {
             flags = flags | BCLS_SOLID_RENDER
+        }
+        if (bf & marrow.BLOCK_AIR) != 0u32 {
+            flags = flags | BCLS_AIR
         }
         if (bf & (marrow.BLOCK_FLUID_ANY | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_LAVA)) != 0u32 {
             flags = flags | BCLS_FLUID

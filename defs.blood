@@ -313,6 +313,14 @@ pub struct KnownHashes {
     pub var_chicken_cold: u64
     /// `minecraft:warm` (chicken variant)
     pub var_chicken_warm: u64
+    /// `minecraft:item_slime` (vanilla slime landing particle)
+    pub part_item_slime: u64
+    /// `minecraft:attack_damage` (item attribute modifier)
+    pub attr_attack_damage: u64
+    /// `minecraft:particle_type` (registry ID list)
+    pub reg_particle_type: u64
+    /// `visuality` (mod ID hash for `SCREEN_EVENT_OPEN_CONFIG`)
+    pub mod_id_hash: u64
 }
 
 /// Computes all `KnownHashes` once at state initialization.
@@ -334,6 +342,10 @@ pub fn KnownHashes.new() -> KnownHashes {
         tag_wither_summon_base: prim.id_hash_full(TAG_WITHER_SUMMON_BASE)
         var_chicken_cold: prim.id_hash_full("minecraft:cold")
         var_chicken_warm: prim.id_hash_full("minecraft:warm")
+        part_item_slime: prim.id_hash_full("minecraft:item_slime")
+        attr_attack_damage: prim.id_hash_full("minecraft:attack_damage")
+        reg_particle_type: prim.id_hash_full("minecraft:particle_type")
+        mod_id_hash: prim.id_hash_full(MOD_ID)
     }
 }
 
@@ -381,17 +393,67 @@ priv fn make_part_def(color_rgba: u32, size: f32, gravity: f32, lifetime_ticks: 
 pub fn register_content(mut pack: content.ContentPackBuilder) {
     let phys: u32 = content.PART_FLAG_PHYSICS
     let bright: u32 = content.PART_FLAG_FULLBRIGHT
-    pack.add_particle(RESOURCE_NS, "sparkle", make_part_def(0xFFFF_FFFFu32, 0.165f32, 0.0f32, 7u16, bright))
-    pack.add_particle(RESOURCE_NS, "bone", make_part_def(0xFFFF_FFFFu32, 0.20f32, 0.6f32, 28u16, phys))
-    pack.add_particle(RESOURCE_NS, "wither_bone", make_part_def(0xFFFF_FFFFu32, 0.20f32, 0.6f32, 28u16, phys))
-    pack.add_particle(RESOURCE_NS, "feather", make_part_def(0xFFFF_FFFFu32, 0.165f32, 0.2f32, 28u16, phys))
-    pack.add_particle(RESOURCE_NS, "cold_feather", make_part_def(0xFFFF_FFFFu32, 0.165f32, 0.2f32, 28u16, phys))
-    pack.add_particle(RESOURCE_NS, "warm_feather", make_part_def(0xFFFF_FFFFu32, 0.165f32, 0.2f32, 28u16, phys))
-    pack.add_particle(RESOURCE_NS, "small_slime_blob", make_part_def(0xFFFF_FFCCu32, 0.19f32, 1.0f32, 13u16, phys))
-    pack.add_particle(RESOURCE_NS, "medium_slime_blob", make_part_def(0xFFFF_FFCCu32, 0.19f32, 1.0f32, 13u16, phys))
-    pack.add_particle(RESOURCE_NS, "big_slime_blob", make_part_def(0xFFFF_FFCCu32, 0.34f32, 1.0f32, 13u16, phys))
-    pack.add_particle(RESOURCE_NS, "charge", make_part_def(0xFFFF_FFFFu32, 0.1875f32, 0.0f32, 10u16, 0u32))
-    pack.add_particle(RESOURCE_NS, "water_circle", make_part_def(0x3F76_E4FFu32, 0.375f32, 0.0f32, 6u16, 0u32))
-    pack.add_particle(RESOURCE_NS, "emerald", make_part_def(0xFFFF_FFFFu32, 0.20f32, 0.6f32, 28u16, phys))
-    pack.add_particle(RESOURCE_NS, "soul", make_part_def(0xFFFF_FFFFu32, 0.525f32, -0.05f32, 18u16, phys))
+    let flat: u32 = content.PART_FLAG_FLAT_HORIZONTAL
+    let rand_spr: u32 = content.PART_FLAG_RANDOM_SPRITE
+    let fade: u32 = content.PART_FLAG_FADE_HALF
+    let wtint: u32 = content.PART_FLAG_BIOME_WATER_TINT
+    let trans: u32 = content.PART_FLAG_TRANSLUCENT
+    pack.add_particle(RESOURCE_NS, "sparkle", make_part_def(0xFFFF_FFFFu32, 0.165f32, 0.0f32, 7u16, bright | trans))
+    pack.add_particle(RESOURCE_NS, "bone", make_part_def(0xFFFF_FFFFu32, 0.20f32, 0.6f32, 28u16, phys | fade | trans))
+    pack.add_particle(RESOURCE_NS, "wither_bone", make_part_def(0xFFFF_FFFFu32, 0.20f32, 0.6f32, 28u16, phys | fade | trans))
+    pack.add_particle(RESOURCE_NS, "feather", make_part_def(0xFFFF_FFFFu32, 0.165f32, 0.2f32, 28u16, phys | fade | trans))
+    pack.add_particle(RESOURCE_NS, "cold_feather", make_part_def(0xFFFF_FFFFu32, 0.165f32, 0.2f32, 28u16, phys | fade | trans))
+    pack.add_particle(RESOURCE_NS, "warm_feather", make_part_def(0xFFFF_FFFFu32, 0.165f32, 0.2f32, 28u16, phys | fade | trans))
+    pack.add_particle(RESOURCE_NS, "small_slime_blob", make_part_def(0xFFFF_FFCCu32, 0.19f32, 1.0f32, 13u16, phys | rand_spr | fade | trans))
+    pack.add_particle(RESOURCE_NS, "medium_slime_blob", make_part_def(0xFFFF_FFCCu32, 0.19f32, 1.0f32, 13u16, phys | rand_spr | fade | trans))
+    pack.add_particle(RESOURCE_NS, "big_slime_blob", make_part_def(0xFFFF_FFCCu32, 0.34f32, 1.0f32, 13u16, phys | rand_spr | fade | trans))
+    pack.add_particle(RESOURCE_NS, "charge", make_part_def(0xFFFF_FFFFu32, 0.1875f32, 0.0f32, 10u16, trans))
+    // White base RGBA because PART_FLAG_BIOME_WATER_TINT multiplies by BiomeColors.getAverageWaterColor.
+    pack.add_particle(RESOURCE_NS, "water_circle", make_part_def(0xFFFF_FFFFu32, 0.375f32, 0.0f32, 6u16, flat | fade | wtint | trans))
+    pack.add_particle(RESOURCE_NS, "emerald", make_part_def(0xFFFF_FFFFu32, 0.20f32, 0.6f32, 28u16, phys | fade | trans))
+    pack.add_particle(RESOURCE_NS, "soul", make_part_def(0xFFFF_FFFFu32, 0.525f32, -0.05f32, 18u16, phys | trans))
+}
+
+/// Returns the client resource ID (`visuality:textures/particle/<name>.png`) for atlas slot `0..35`.
+@budget(max_heap_allocs: 0)
+pub fn sprite_resource_id(sprite_idx: u8) -> str {
+    match sprite_idx {
+        0u8 => "visuality:textures/particle/sparkle_0.png",
+        1u8 => "visuality:textures/particle/sparkle_1.png",
+        2u8 => "visuality:textures/particle/sparkle_2.png",
+        3u8 => "visuality:textures/particle/sparkle_3.png",
+        4u8 => "visuality:textures/particle/sparkle_4.png",
+        5u8 => "visuality:textures/particle/sparkle_5.png",
+        6u8 => "visuality:textures/particle/bone.png",
+        7u8 => "visuality:textures/particle/wither_bone.png",
+        8u8 => "visuality:textures/particle/emerald.png",
+        9u8 => "visuality:textures/particle/feather.png",
+        10u8 => "visuality:textures/particle/cold_feather.png",
+        11u8 => "visuality:textures/particle/warm_feather.png",
+        12u8 => "visuality:textures/particle/big_slime_blob_0.png",
+        13u8 => "visuality:textures/particle/big_slime_blob_1.png",
+        14u8 => "visuality:textures/particle/big_slime_blob_2.png",
+        15u8 => "visuality:textures/particle/charge_0.png",
+        16u8 => "visuality:textures/particle/charge_1.png",
+        17u8 => "visuality:textures/particle/charge_2.png",
+        18u8 => "visuality:textures/particle/charge_3.png",
+        19u8 => "visuality:textures/particle/empty.png",
+        20u8 => "visuality:textures/particle/water_circle_0.png",
+        21u8 => "visuality:textures/particle/water_circle_1.png",
+        22u8 => "visuality:textures/particle/water_circle_2.png",
+        23u8 => "visuality:textures/particle/water_circle_3.png",
+        24u8 => "visuality:textures/particle/water_circle_4.png",
+        25u8 => "visuality:textures/particle/soul_0.png",
+        26u8 => "visuality:textures/particle/soul_1.png",
+        27u8 => "visuality:textures/particle/soul_2.png",
+        28u8 => "visuality:textures/particle/soul_3.png",
+        29u8 => "visuality:textures/particle/soul_4.png",
+        30u8 => "visuality:textures/particle/soul_5.png",
+        31u8 => "visuality:textures/particle/soul_6.png",
+        32u8 => "visuality:textures/particle/soul_7.png",
+        33u8 => "visuality:textures/particle/soul_8.png",
+        34u8 => "visuality:textures/particle/soul_9.png",
+        35u8 => "visuality:textures/particle/soul_10.png",
+        _ => "",
+    }
 }

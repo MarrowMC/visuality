@@ -1,15 +1,58 @@
 namespace visuality
 
-// All 7 upstream Visuality `0.8.0+26.4` client-side particle trigger rules:
-//   1. `BlockMixin.animateTick` (soul sand/soil + shiny blocks) -> LIVE
-//   2. `EntityMixin.spawnSprintParticle` (soul sand/soil sprint) -> LIVE (local player; other entities await `GAP-VIS-04` `in_liquid`)
-//   3. `LivingEntityMixin.tick` (shiny armor sparkles) -> LIVE (non-local entities; local player 3rd-person awaits `GAP-LZ-06`; baby zombie skip awaits `GAP-VIS-04`)
-//   4. `CreeperEntityMixin.tick` (charged creeper sparks) -> pure rule ready; live hook awaits `GAP-VIS-04` (`ENTITY_FLAG_POWERED`)
-//   5. `LivingEntityMixin.hurtClient` (entity hit particles + chicken variants) -> pure rule ready; live hook awaits `GAP-VIS-02`, `GAP-VIS-03`, `GAP-VIS-04`
-//   6. `SlimeEntityMixin` (`AbstractCubeMob.tick` landing replacement) -> pure rule ready; live hook awaits `GAP-VIS-04`, `GAP-VIS-05`
-//   7. `CirclesOnWaterEvent` (rain ripples on water) -> pure rule ready; live hook awaits `GAP-VIS-01`, `GAP-VIS-04`, `GAP-VIS-06`
-//
-// Zero hacks or fake heuristics are used for blocked live triggers.
+// All 7 upstream Visuality `0.8.0+26.4` client-side particle trigger rules (100% live, `side: .Client`):
+//   1. `BlockMixin.animateTick` (soul sand/soil + shiny blocks, exact `BLOCK_SOLID_RENDER` / `BLOCK_AIR`)
+//   2. `EntityMixin.spawnSprintParticle` (local player + non-local entities via `ENTITY_FLAG_IN_WATER`/`IN_LAVA`)
+//   3. `LivingEntityMixin.tick` (shiny armor, local player 3rd-person, baby `Zombie` skip via `ENTITY_FLAG_BABY`)
+//   4. `CreeperEntityMixin.tick` (charged creeper sparks via `ENTITY_FLAG_POWERED`)
+//   5. `LivingEntityMixin.hurtClient` (`client_damage_events` + `entity_visual_meta` + `item_attribute_modifier` + `Gpu.spawn_client_particle`)
+//   6. `SlimeEntityMixin` (`Gpu.set_particle_filter` `INTERCEPT` + `SCOPE_ENTITY_TICK` on `minecraft:slime` + `poll_intercepted_particles`)
+//   7. `CirclesOnWaterEvent` (`heightmap_y(MOTION_BLOCKING)` + `biome_climate_at` + `PLAYER_FLAG_UNDER_WATER` + blended `water_rgb`)
+
+/// Local player inventory armor slot indices (matching vanilla `Inventory`).
+priv const INV_SLOT_FEET: u16 = 36u16
+priv const INV_SLOT_LEGS: u16 = 37u16
+priv const INV_SLOT_CHEST: u16 = 38u16
+priv const INV_SLOT_HEAD: u16 = 39u16
+
+/// Per-family cumulative spawn counters for `/visuality status` and diagnostics.
+@derive(Copy, Eq)
+pub struct SpawnStats {
+    /// Sparkles spawned by `shinyBlocks`.
+    pub sparkle_blk: u64
+    /// Sparkles spawned by `shinyArmor`.
+    pub sparkle_arm: u64
+    /// Soul wisps spawned by ambient `animateTick` and sprinting.
+    pub soul: u64
+    /// Charge sparks spawned around powered creepers.
+    pub charge: u64
+    /// Built-in hit particles spawned from `client_damage_events`.
+    pub hit: u64
+    /// External `SimpleParticleType` hit particles spawned via `Gpu.spawn_client_particle`.
+    pub hit_ext: u64
+    /// Slime blobs spawned in place of intercepted `minecraft:item_slime`.
+    pub slime: u64
+    /// Rain water circles spawned on open water surfaces.
+    pub water: u64
+    /// Resource-reload (`appearance_epoch`) refreshes observed this session.
+    pub reloads: u64
+}
+
+/// Returns zeroed `SpawnStats`.
+@budget(max_heap_allocs: 0)
+pub fn SpawnStats.zero() -> SpawnStats {
+    SpawnStats {
+        sparkle_blk: 0u64
+        sparkle_arm: 0u64
+        soul: 0u64
+        charge: 0u64
+        hit: 0u64
+        hit_ext: 0u64
+        slime: 0u64
+        water: 0u64
+        reloads: 0u64
+    }
+}
 
 /// Per-entity hit-particle cooldown in ticks (upstream `LivingEntityMixin.ticksDelay = 10`).
 pub const HIT_COOLDOWN_TICKS: u8 = 10u8
@@ -113,7 +156,7 @@ pub fn HitCooldownTable.set(mut t: HitCooldownTable, entity_key: u64, ticks: u8)
 }
 
 /// One queued spawn for a user-configured non-`visuality:*` `SimpleParticleType`
-/// (forwarded to `Gpu.spawn_client_particle` once `GAP-VIS-02` lands).
+/// (forwarded to `marrow.Gpu.spawn_client_particle`).
 @derive(Copy, Eq)
 pub struct ExternalParticleSpawn {
     /// `xxh64("ns:path", 0)` of the target `SimpleParticleType`.
@@ -550,12 +593,13 @@ pub fn try_spawn_water_circle_sample(
 }
 
 // ---------------------------------------------------------------------------
-// Live `WorldRead` drivers for triggers supported cleanly on `snap-259ac118`
+// Live client-side drivers (all 7 triggers, zero `CAP_WORLD_WRITE`)
 // ---------------------------------------------------------------------------
 
 priv fn do_animate_tick_one(
     mut pool: ParticlePool,
     mut cache: BlockStateCache,
+    mut stats: SpawnStats,
     kh: KnownHashes,
     shiny_blocks: IdTagRegistry,
     dim: i32,
@@ -583,14 +627,20 @@ priv fn do_animate_tick_one(
     if (!soul_enabled || !is_soul) && (!shiny_enabled || !is_shiny) {
         return
     }
-    let above_air: bool = false
     if soul_enabled && is_soul {
         let up_s: u32 = marrow.WorldRead.get_block(dim, bx, by + 1i32, bz)
         let up_c: BlockCacheEntry = classify_block_state(mut cache, kh, shiny_blocks, up_s)
-        above_air = (up_c.flags & BCLS_AIR) != 0u8
+        let above_air: bool = (up_c.flags & BCLS_AIR) != 0u8
+        let sn: u32 = sample_animate_tick_block(
+            mut pool, bx, by, bz,
+            true, true, above_air,
+            false, false, 0u8,
+            cam_pos, status, mut rng,
+        )
+        stats.soul += sn.to_u64()
     }
-    let solid_mask: u8 = 0u8
     if shiny_enabled && is_shiny {
+        let solid_mask: u8 = 0u8
         let dxs: [i32; 6] = [0i32, 0i32, 0i32, 0i32, -1i32, 1i32]
         let dys: [i32; 6] = [-1i32, 1i32, 0i32, 0i32, 0i32, 0i32]
         let dzs: [i32; 6] = [0i32, 0i32, -1i32, 1i32, 0i32, 0i32]
@@ -605,13 +655,14 @@ priv fn do_animate_tick_one(
             }
             d += 1u64
         }
+        let bn: u32 = sample_animate_tick_block(
+            mut pool, bx, by, bz,
+            false, false, false,
+            true, true, solid_mask,
+            cam_pos, status, mut rng,
+        )
+        stats.sparkle_blk += bn.to_u64()
     }
-    let _n: u32 = sample_animate_tick_block(
-        mut pool, bx, by, bz,
-        soul_enabled, is_soul, above_air,
-        shiny_enabled, is_shiny, solid_mask,
-        cam_pos, status, mut rng,
-    )
 }
 
 /// Runs vanilla `ClientLevel.animateTick`'s exact `667` samples at radius `16` and `667` at radius `32`
@@ -619,6 +670,7 @@ priv fn do_animate_tick_one(
 pub fn run_animate_tick_live(
     mut pool: ParticlePool,
     mut cache: BlockStateCache,
+    mut stats: SpawnStats,
     kh: KnownHashes,
     shiny_blocks: IdTagRegistry,
     dim: i32,
@@ -637,8 +689,8 @@ pub fn run_animate_tick_live(
     let cz: i32 = floor_i32(player_pos.z)
     let i: u32 = 0u32
     while i < ANIMATE_TICK_SAMPLES {
-        do_animate_tick_one(mut pool, mut cache, kh, shiny_blocks, dim, cx, cy, cz, 16i32, soul_enabled, shiny_enabled, cam_pos, status, mut rng)
-        do_animate_tick_one(mut pool, mut cache, kh, shiny_blocks, dim, cx, cy, cz, 32i32, soul_enabled, shiny_enabled, cam_pos, status, mut rng)
+        do_animate_tick_one(mut pool, mut cache, mut stats, kh, shiny_blocks, dim, cx, cy, cz, 16i32, soul_enabled, shiny_enabled, cam_pos, status, mut rng)
+        do_animate_tick_one(mut pool, mut cache, mut stats, kh, shiny_blocks, dim, cx, cy, cz, 32i32, soul_enabled, shiny_enabled, cam_pos, status, mut rng)
         i += 1u32
     }
 }
@@ -660,11 +712,46 @@ priv fn read_entity_shiny_mask(reg: IdTagRegistry, eid: ai.EntityId) -> u8 needs
     mask
 }
 
-/// Runs live `shinyArmor` (for entities within 32 blocks of `cam_pos`) and local-player
-/// `spawnSprintParticle` soul particles on `#minecraft:wither_summon_base_blocks`.
+priv fn read_local_player_shiny_mask(reg: IdTagRegistry) -> u8 needs { marrow.WorldRead, marrow.Data } {
+    let mask: u8 = 0u8
+    if is_shiny_armor_stack(reg, marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, INV_SLOT_FEET)) {
+        mask = mask | 1u8
+    }
+    if is_shiny_armor_stack(reg, marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, INV_SLOT_LEGS)) {
+        mask = mask | 2u8
+    }
+    if is_shiny_armor_stack(reg, marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, INV_SLOT_CHEST)) {
+        mask = mask | 4u8
+    }
+    if is_shiny_armor_stack(reg, marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, INV_SLOT_HEAD)) {
+        mask = mask | 8u8
+    }
+    mask
+}
+
+priv fn is_soul_base_below(
+    mut cache: BlockStateCache,
+    kh: KnownHashes,
+    shiny_blocks: IdTagRegistry,
+    dim: i32,
+    pos: marrow.Vec3d,
+) -> bool needs { marrow.WorldRead, marrow.Data } {
+    // Matches `Entity.getOnPosLegacy()` (`y - 0.2`).
+    let bx: i32 = floor_i32(pos.x)
+    let by: i32 = floor_i32(pos.y - 0.2f64)
+    let bz: i32 = floor_i32(pos.z)
+    let sid: u32 = marrow.WorldRead.get_block(dim, bx, by, bz)
+    let cls: BlockCacheEntry = classify_block_state(mut cache, kh, shiny_blocks, sid)
+    (cls.flags & BCLS_SOUL_BASE) != 0u8
+}
+
+/// Runs live `spawnSprintParticle` (local player + nearby entities), `shinyArmor`
+/// (including local player in third-person and baby `Zombie` exclusion), and
+/// `CreeperEntityMixin` charged creeper `charge` sparks within 32 blocks of `cam_pos`.
 pub fn run_entity_triggers_live(
     mut pool: ParticlePool,
     mut cache: BlockStateCache,
+    mut stats: SpawnStats,
     mut entity_buf: [ai.EntityId],
     kh: KnownHashes,
     regs: CompiledRegistries,
@@ -674,6 +761,7 @@ pub fn run_entity_triggers_live(
     is_first_person: bool,
     shiny_armor_enabled: bool,
     soul_enabled: bool,
+    charge_enabled: bool,
     cam_pos: marrow.Vec3d,
     status: ParticleStatus,
     mut rng: JavaRandom,
@@ -681,32 +769,26 @@ pub fn run_entity_triggers_live(
     if status == ParticleStatus.Minimal {
         return
     }
+    if !shiny_armor_enabled && !soul_enabled && !charge_enabled {
+        return
+    }
+
+    let pf: u32 = vitals.flags
+    let local_alive: bool = (pf & marrow.PLAYER_FLAG_DEAD) == 0u32
 
     // Local-player `Entity.canSpawnSprintParticle()` + `EntityMixin.spawnSprintParticle`.
     if soul_enabled {
-        let pf: u32 = vitals.flags
         let can_sprint: bool = (pf & marrow.PLAYER_FLAG_SPRINTING) != 0u32
             && (pf & marrow.PLAYER_FLAG_IN_WATER) == 0u32
             && (pf & marrow.PLAYER_FLAG_IN_LAVA) == 0u32
             && (pf & marrow.PLAYER_FLAG_SNEAKING) == 0u32
-            && (pf & marrow.PLAYER_FLAG_DEAD) == 0u32
+            && local_alive
             && vitals.game_mode != marrow.GAME_MODE_SPECTATOR
-        if can_sprint {
-            // Matches `Entity.getOnPosLegacy()` (`y - 0.2`).
-            let bx: i32 = floor_i32(player_pos.x)
-            let by: i32 = floor_i32(player_pos.y - 0.2f64)
-            let bz: i32 = floor_i32(player_pos.z)
-            let sid: u32 = marrow.WorldRead.get_block(dim, bx, by, bz)
-            let cls: BlockCacheEntry = classify_block_state(mut cache, kh, regs.shiny_blocks, sid)
-            let _ok: bool = try_spawn_sprint_soul(
-                mut pool, true, true, (cls.flags & BCLS_SOUL_BASE) != 0u8,
-                player_pos, cam_pos, status, mut rng,
-            )
+        if can_sprint && is_soul_base_below(mut cache, kh, regs.shiny_blocks, dim, player_pos) {
+            if try_spawn_sprint_soul(mut pool, true, true, true, player_pos, cam_pos, status, mut rng) {
+                stats.soul += 1u64
+            }
         }
-    }
-
-    if !shiny_armor_enabled {
-        return
     }
 
     let local_uuid: Option<(u64, u64)> = marrow.WorldRead.player_uuid(marrow.LOCAL_PLAYER_ID)
@@ -715,30 +797,336 @@ pub fn run_entity_triggers_live(
     let n: u32 = marrow.WorldRead.entity_query_box(dim, min_p, max_p, mut entity_buf)
     let count: u64 = if n.to_u64() > entity_buf.len() { entity_buf.len() } else { n.to_u64() }
 
+    let saw_local: bool = false
     let i: u64 = 0u64
     while i < count {
         let eid: ai.EntityId = entity_buf[i]
         if marrow.WorldRead.entity_get(eid) is .Some(info) {
-            let is_living: bool = (info.flags & marrow.ENTITY_FLAG_LIVING) != 0u32
-            let is_alive: bool = (info.flags & marrow.ENTITY_FLAG_DEAD) == 0u32
-            if is_living && is_alive {
+            let ef: u32 = info.flags
+            let is_alive: bool = (ef & marrow.ENTITY_FLAG_DEAD) == 0u32
+            if is_alive {
                 let is_local: bool = match (local_uuid, marrow.WorldRead.entity_uuid(eid)) {
                     (.Some((lh, ll)), .Some((eh, el))) => lh == eh && ll == el,
                     _ => false,
                 }
-                if !(is_local && is_first_person) {
-                    let mask: u8 = read_entity_shiny_mask(regs.shiny_armor, eid)
-                    if mask != 0u8 {
-                        let sneaking: bool = (info.flags & marrow.ENTITY_FLAG_SNEAKING) != 0u32
-                        // Note: `is_baby_zombie` awaits `ENTITY_FLAG_BABY` (`GAP-VIS-04`).
-                        let _ok: bool = try_spawn_shiny_armor(
-                            mut pool, true, true, is_local, is_first_person,
-                            false, sneaking, mask, info.pos, cam_pos, status, mut rng,
-                        )
+                if is_local {
+                    saw_local = true
+                }
+
+                // Non-local entity `Entity.canSpawnSprintParticle()`.
+                if soul_enabled && !is_local {
+                    let can_sp: bool = (ef & marrow.ENTITY_FLAG_SPRINTING) != 0u32
+                        && (ef & marrow.ENTITY_FLAG_IN_WATER) == 0u32
+                        && (ef & marrow.ENTITY_FLAG_IN_LAVA) == 0u32
+                        && (ef & marrow.ENTITY_FLAG_SPECTATOR) == 0u32
+                        && (ef & marrow.ENTITY_FLAG_SNEAKING) == 0u32
+                    if can_sp && is_soul_base_below(mut cache, kh, regs.shiny_blocks, dim, info.pos) {
+                        if try_spawn_sprint_soul(mut pool, true, true, true, info.pos, cam_pos, status, mut rng) {
+                            stats.soul += 1u64
+                        }
+                    }
+                }
+
+                // `CreeperEntityMixin.tick`: charged creeper sparks.
+                if charge_enabled && info.type_hash == kh.ent_creeper {
+                    let powered: bool = (ef & marrow.ENTITY_FLAG_POWERED) != 0u32
+                    if try_spawn_creeper_charge(mut pool, true, true, powered, info.pos, cam_pos, status, mut rng) {
+                        stats.charge += 1u64
+                    }
+                }
+
+                // `LivingEntityMixin.tick`: shiny armor sparkles (skip baby zombies & local 1st-person).
+                let is_living: bool = (ef & marrow.ENTITY_FLAG_LIVING) != 0u32
+                if shiny_armor_enabled && is_living && !(is_local && is_first_person) {
+                    let is_baby_zombie: bool = is_zombie_type(kh, info.type_hash)
+                        && (ef & marrow.ENTITY_FLAG_BABY) != 0u32
+                    if !is_baby_zombie {
+                        let mask: u8 = if is_local {
+                            let em: u8 = read_entity_shiny_mask(regs.shiny_armor, eid)
+                            if em != 0u8 { em } else { read_local_player_shiny_mask(regs.shiny_armor) }
+                        } else {
+                            read_entity_shiny_mask(regs.shiny_armor, eid)
+                        }
+                        if mask != 0u8 {
+                            let sneaking: bool = (ef & marrow.ENTITY_FLAG_SNEAKING) != 0u32
+                            if try_spawn_shiny_armor(
+                                mut pool, true, true, is_local, is_first_person,
+                                false, sneaking, mask, info.pos, cam_pos, status, mut rng,
+                            ) {
+                                stats.sparkle_arm += 1u64
+                            }
+                        }
                     }
                 }
             }
         }
         i += 1u64
+    }
+
+    // Fallback when the local player is not returned by `entity_query_box` (e.g. client mirror / SimHost).
+    if shiny_armor_enabled && !saw_local && local_alive && !is_first_person {
+        let mask: u8 = read_local_player_shiny_mask(regs.shiny_armor)
+        if mask != 0u8 {
+            let sneaking: bool = (pf & marrow.PLAYER_FLAG_SNEAKING) != 0u32
+            if try_spawn_shiny_armor(
+                mut pool, true, true, true, false,
+                false, sneaking, mask, player_pos, cam_pos, status, mut rng,
+            ) {
+                stats.sparkle_arm += 1u64
+            }
+        }
+    }
+}
+
+/// Drains `WorldRead.client_damage_events` (up to 128 events/tick) and spawns
+/// configured hit particles (built-in via `ParticlePool`, external via `Gpu.spawn_client_particle`).
+/// Always advances `last_seq` so disabled/minimal periods never replay stale bursts.
+pub fn run_hit_particles_live(
+    mut pool: ParticlePool,
+    mut cooldowns: HitCooldownTable,
+    mut stats: SpawnStats,
+    mut dmg_buf: [marrow.ClientDamageEvent],
+    mut last_seq: u64,
+    reg: HitParticleRegistry,
+    known_particles: [u64],
+    kh: KnownHashes,
+    hit_enabled: bool,
+    cam_pos: marrow.Vec3d,
+    status: ParticleStatus,
+    mut rng: JavaRandom,
+) needs { marrow.WorldRead, marrow.Gpu } {
+    let ext: [ExternalParticleSpawn; 32] = [ExternalParticleSpawn.empty(); 32]
+    let zero_vel: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    let pass: u32 = 0u32
+    while pass < 2u32 {
+        let got: u32 = marrow.WorldRead.client_damage_events(last_seq, mut dmg_buf)
+        if got == 0u32 {
+            return
+        }
+        let n: u64 = if got.to_u64() > dmg_buf.len() { dmg_buf.len() } else { got.to_u64() }
+        let i: u64 = 0u64
+        while i < n {
+            let ev: marrow.ClientDamageEvent = dmg_buf[i]
+            if ev.seq > last_seq {
+                last_seq = ev.seq
+            }
+            let valid_kind: bool = ev.kind == marrow.CLIENT_DMG_KIND_HURT_CLIENT
+                || ev.kind == marrow.CLIENT_DMG_KIND_DAMAGE_EVENT
+            let target_living: bool = (ev.flags & marrow.CLIENT_DMG_FLAG_TARGET_LIVING) != 0u32
+            if hit_enabled && status != ParticleStatus.Minimal && valid_kind && target_living {
+                let target_alive: bool = (ev.flags & marrow.CLIENT_DMG_FLAG_TARGET_ALIVE) != 0u32
+                let attacker_living: bool = (ev.flags & marrow.CLIENT_DMG_FLAG_ATTACKER_LIVING) != 0u32
+                let has_dmg: bool = (ev.flags & marrow.CLIENT_DMG_FLAG_HAS_WEAPON_DMG) != 0u32
+                let dmg_val: f32 = ev.weapon_attack_damage
+                if !has_dmg && ev.weapon_hash != 0u64 {
+                    if marrow.WorldRead.item_attribute_modifier(
+                        ev.weapon_hash, 0u32, kh.attr_attack_damage, marrow.ENTITY_HAND_MAIN,
+                    ) is .Some(ad) {
+                        if std.f64.is_finite(ad) {
+                            has_dmg = true
+                            dmg_val = ad.to_f32()
+                        }
+                    }
+                }
+                let cvar: ChickenVariantKind = if ev.target_type_hash == kh.ent_chicken {
+                    let vh: u64 = if ev.target_variant_hash != 0u64 {
+                        ev.target_variant_hash
+                    } else {
+                        match marrow.WorldRead.entity_visual_meta(ev.target) {
+                            .Some(m) => m.variant_hash,
+                            .None => 0u64,
+                        }
+                    }
+                    chicken_variant_from_hash(kh, vh)
+                } else {
+                    .Temperate
+                }
+                let inp: HitEventInput = HitEventInput {
+                    target_key: ev.target.bits
+                    target_type_hash: ev.target_type_hash
+                    target_alive: target_alive
+                    attacker_is_living: attacker_living
+                    pos: ev.target_pos
+                    bb_height: ev.target_bb_height
+                    has_attack_damage: has_dmg
+                    attack_damage: dmg_val
+                    chicken_variant: cvar
+                }
+                let (bn, en): (u32, u32) = spawn_hit_particles_for_event(
+                    mut pool, mut cooldowns, reg, kh, true, inp, cam_pos, status, mut ext, mut rng,
+                )
+                stats.hit += bn.to_u64()
+                let ei: u64 = 0u64
+                while ei < en.to_u64() && ei < 32u64 {
+                    let es: ExternalParticleSpawn = ext[ei]
+                    if is_known_particle_hash(known_particles, es.particle_hash) {
+                        let ep: marrow.Vec3d = marrow.Vec3d { x: es.x, y: es.y, z: es.z }
+                        if marrow.Gpu.spawn_client_particle(es.particle_hash, ep, zero_vel, 0u64, 0u32) {
+                            stats.hit_ext += 1u64
+                        }
+                    }
+                    ei += 1u64
+                }
+            }
+            i += 1u64
+        }
+        if n < dmg_buf.len() {
+            return
+        }
+        pass += 1u32
+    }
+}
+
+/// Synchronizes the per-mod `Gpu.set_particle_filter` rule for `minecraft:item_slime`
+/// scoped strictly to `PARTICLE_FILTER_SCOPE_ENTITY_TICK` + `minecraft:slime`
+/// (so `/particle minecraft:item_slime`, `SlimeBlock` bounces, and `MagmaCube` stay untouched).
+pub fn sync_slime_filter(kh: KnownHashes, want_enabled: bool) -> bool needs { marrow.Gpu } {
+    if want_enabled {
+        let hashes: [u64; 1] = [kh.part_item_slime]
+        marrow.Gpu.set_particle_filter(
+            hashes,
+            marrow.PARTICLE_FILTER_INTERCEPT,
+            marrow.PARTICLE_FILTER_SCOPE_ENTITY_TICK,
+            kh.ent_slime,
+        )
+    } else {
+        let empty: [u64; 0] = []
+        marrow.Gpu.set_particle_filter(
+            empty,
+            marrow.PARTICLE_FILTER_OFF,
+            marrow.PARTICLE_FILTER_SCOPE_ALL,
+            0u64,
+        )
+    }
+}
+
+/// Drains intercepted `minecraft:item_slime` particles from `AbstractCubeMob.tick`
+/// and replaces them with `small`/`medium`/`big_slime_blob` matching `getSize()`.
+pub fn run_slime_intercepts_live(
+    mut pool: ParticlePool,
+    mut stats: SpawnStats,
+    mut buf: [marrow.InterceptedParticle],
+    kh: KnownHashes,
+    slime_enabled: bool,
+    cam_pos: marrow.Vec3d,
+    status: ParticleStatus,
+    mut rng: JavaRandom,
+) needs { marrow.Gpu, marrow.WorldRead } {
+    let pass: u32 = 0u32
+    while pass < 4u32 {
+        let got: u32 = marrow.Gpu.poll_intercepted_particles(mut buf)
+        if got == 0u32 {
+            return
+        }
+        let n: u64 = if got.to_u64() > buf.len() { buf.len() } else { got.to_u64() }
+        let i: u64 = 0u64
+        while i < n {
+            let ip: marrow.InterceptedParticle = buf[i]
+            if slime_enabled && ip.particle_hash == kh.part_item_slime && ip.source_type_hash == kh.ent_slime {
+                let sz: i32 = if ip.source_size > 0i32 {
+                    ip.source_size
+                } else {
+                    match marrow.WorldRead.entity_visual_meta(ip.source_entity) {
+                        .Some(m) => if m.size > 0i32 { m.size } else { 1i32 },
+                        .None => 1i32,
+                    }
+                }
+                let before: u64 = pool.total_spawned
+                let _rep: bool = spawn_slime_blob_at(
+                    mut pool, true, true, sz, ip.pos.x, ip.pos.y, ip.pos.z, cam_pos, status, mut rng,
+                )
+                if pool.total_spawned > before {
+                    stats.slime += 1u64
+                }
+            }
+            i += 1u64
+        }
+        if n < buf.len() {
+            return
+        }
+        pass += 1u32
+    }
+}
+
+/// Runs live `CirclesOnWaterEvent.onTick` using `heightmap_y(MOTION_BLOCKING)`,
+/// `biome_climate_at` (precipitation, `warmEnoughToRain`, blended `BiomeColors.getAverageWaterColor`),
+/// and `PLAYER_FLAG_UNDER_WATER`.
+pub fn run_water_circles_live(
+    mut pool: ParticlePool,
+    mut cache: BlockStateCache,
+    mut stats: SpawnStats,
+    kh: KnownHashes,
+    shiny_blocks: IdTagRegistry,
+    wc: WaterCirclesConfig,
+    dim: i32,
+    winfo: Option<marrow.WorldInfo>,
+    player_pos: marrow.Vec3d,
+    vitals: marrow.PlayerVitals,
+    is_paused: bool,
+    cam_pos: marrow.Vec3d,
+    status: ParticleStatus,
+    mut rng: JavaRandom,
+) needs { marrow.WorldRead, marrow.Data } {
+    let raining: bool = match winfo {
+        .Some(w) => std.f32.is_finite(w.rain) && w.rain > RAIN_LEVEL_THRESHOLD,
+        .None => false,
+    }
+    let env: WaterCircleEnv = WaterCircleEnv {
+        enabled: wc.enabled
+        is_paused: is_paused
+        particle_status: status
+        has_player: true
+        player_under_water: (vitals.flags & marrow.PLAYER_FLAG_UNDER_WATER) != 0u32
+        is_overworld: dim == 0i32
+        is_raining: raining
+    }
+    if !water_circles_shown(env) {
+        return
+    }
+    let samples: u32 = water_circle_sample_count(wc.density, wc.radius, mut rng)
+    if samples == 0u32 {
+        return
+    }
+    // Check player's `getOnPos()` biome warmth and dimension weather support (matching upstream).
+    let pbx: i32 = floor_i32(player_pos.x)
+    let pby: i32 = floor_i32(player_pos.y - 0.2f64)
+    let pbz: i32 = floor_i32(player_pos.z)
+    let .Some(pc) = marrow.WorldRead.biome_climate_at(dim, pbx, pby, pbz) else {
+        return
+    }
+    if (pc.flags & marrow.CLIMATE_FLAG_CAN_HAVE_WEATHER) == 0u8 {
+        return
+    }
+    let player_warm: bool = (pc.flags & marrow.CLIMATE_FLAG_WARM_ENOUGH_TO_RAIN) != 0u8
+    if !player_warm {
+        return
+    }
+
+    let i: u32 = 0u32
+    while i < samples {
+        let (sx, sz): (i32, i32) = water_circle_pick_column(player_pos.x, player_pos.z, wc.radius, mut rng)
+        if marrow.WorldRead.heightmap_y(dim, marrow.HEIGHTMAP_MOTION_BLOCKING, sx, sz) is .Some(top_y) {
+            if marrow.WorldRead.biome_climate_at(dim, sx, top_y, sz) is .Some(tc) {
+                let precip_rain: bool = tc.precipitation == marrow.PRECIP_RAIN
+                let warm: bool = player_warm && (tc.flags & marrow.CLIMATE_FLAG_WARM_ENOUGH_TO_RAIN) != 0u8
+                if precip_rain && warm {
+                    let below_s: u32 = marrow.WorldRead.get_block(dim, sx, top_y - 1i32, sz)
+                    let top_s: u32 = marrow.WorldRead.get_block(dim, sx, top_y, sz)
+                    let below_c: BlockCacheEntry = classify_block_state(mut cache, kh, shiny_blocks, below_s)
+                    let top_c: BlockCacheEntry = classify_block_state(mut cache, kh, shiny_blocks, top_s)
+                    let below_water: bool = (below_c.flags & BCLS_WATER_FULL) != 0u8
+                    let top_air: bool = (top_c.flags & BCLS_AIR) != 0u8
+                    let wrgb: u32 = if tc.water_rgb != 0u32 { tc.water_rgb } else { DEFAULT_WATER_RGB }
+                    if try_spawn_water_circle_sample(
+                        mut pool, sx, top_y, sz,
+                        true, true, below_water, top_air,
+                        wc.colored, wrgb, cam_pos, status, mut rng,
+                    ) {
+                        stats.water += 1u64
+                    }
+                }
+            }
+        }
+        i += 1u32
     }
 }

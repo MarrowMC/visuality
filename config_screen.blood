@@ -51,6 +51,8 @@ priv const CFG_ENTRY_MAX_BYTES: u32 = 128u32
 pub struct ConfigScreenState {
     /// `true` while the config screen is open.
     pub open: bool
+    /// `true` when opened outside a world (for example from `TitleScreen` via Mod Menu).
+    pub opened_from_menu: bool
     /// `true` while waiting to open `MarrowScreen` after `/visuality`.
     pub pending_open: bool
     /// Remaining ticks before discarding a stale `pending_open`.
@@ -81,6 +83,7 @@ pub struct ConfigScreenState {
 pub fn ConfigScreenState.new() -> ConfigScreenState {
     ConfigScreenState {
         open: false
+        opened_from_menu: false
         pending_open: false
         pending_ticks: 0u8
         host_seen_open: false
@@ -108,6 +111,7 @@ pub fn ConfigScreenState.sync_from_config(mut sc: ConfigScreenState, cfg: Config
 /// Marks the config screen open with a fresh draft copied from `cfg`.
 pub fn ConfigScreenState.begin_open(mut sc: ConfigScreenState, cfg: Config) {
     sc.open = true
+    sc.opened_from_menu = false
     sc.pending_open = false
     sc.pending_ticks = 0u8
     sc.host_seen_open = false
@@ -121,6 +125,7 @@ pub fn ConfigScreenState.begin_open(mut sc: ConfigScreenState, cfg: Config) {
 /// Clears all session-only config screen state (prevents ghost screens on disconnect/shutdown).
 pub fn ConfigScreenState.reset(mut sc: ConfigScreenState) {
     sc.open = false
+    sc.opened_from_menu = false
     sc.pending_open = false
     sc.pending_ticks = 0u8
     sc.host_seen_open = false

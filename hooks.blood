@@ -1,6 +1,7 @@
 namespace visuality
 
-// Marrow client lifecycle, tick, 3D VFX render, 2D config-screen, and command hooks.
+// Marrow client lifecycle, tick, 3D VFX render, 2D config-screen, Mod Menu
+// `SCREEN_EVENT_OPEN_CONFIG`, and `/visuality` command hooks (`side: .Client`).
 
 /// Option identifier accepted by `/visuality toggle <name>`.
 @derive(Copy, Eq)
@@ -34,7 +35,7 @@ pub enum ClientCommand {
     ReloadConfig
     /// Reset config to upstream defaults and persist (`/visuality reset`).
     ResetConfig
-    /// Print live particle pool and config summary (`/visuality status`).
+    /// Print live particle pool and per-family spawn summary (`/visuality status`).
     Status
     /// Toggle one boolean option and persist (`/visuality toggle <name>`).
     Toggle(ToggleTarget)
@@ -105,11 +106,128 @@ priv fn handle_escape(mut st: LiveState) needs { marrow.Ui } {
     }
 }
 
-priv fn ensure_atlas_uploaded(mut st: LiveState) -> u32 needs { marrow.Core, marrow.Gpu } {
+priv fn find_sprite_stack_depth(listing: str, target_id: str) -> u32 {
+    let n: u64 = listing.len()
+    let tlen: u64 = target_id.len()
+    if tlen == 0u64 || n <= tlen {
+        return 0u32
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || listing.byte(i) == '\n' {
+            if i > start + tlen && listing.byte(start + tlen) == '\t' {
+                let matches: bool = true
+                let k: u64 = 0u64
+                while k < tlen {
+                    if listing.byte(start + k) != target_id.byte(k) {
+                        matches = false
+                        break
+                    }
+                    k += 1u64
+                }
+                if matches {
+                    let acc: u32 = 0u32
+                    let p: u64 = start + tlen + 1u64
+                    while p < i {
+                        let b: u8 = listing.byte(p)
+                        if b >= '0' && b <= '9' && acc < 1000u32 {
+                            acc = acc * 10u32 + (b - '0').to_u32()
+                        } else if b != '\r' {
+                            break
+                        }
+                        p += 1u64
+                    }
+                    return acc
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+/// Applies any active resource-pack overrides (`stack_depth > 1`) for
+/// `visuality:textures/particle/*.png` matching the sprite's native texel size.
+priv fn apply_resource_pack_overrides(mut rgba: [u8]) -> u32 needs { marrow.Data } {
+    let probe: [u8; 0] = []
+    let need: i64 = marrow.Data.list_data_resources(marrow.DATA_DOMAIN_CLIENT, "textures/particle", ".png", mut probe)
+    if need <= 0i64 || need > 262_144i64 {
+        return 0u32
+    }
+    let lbuf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let got: i64 = marrow.Data.list_data_resources(marrow.DATA_DOMAIN_CLIENT, "textures/particle", ".png", mut lbuf)
+    if got <= 0i64 || got > need {
+        return 0u32
+    }
+    let listing_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(lbuf.view_of()[0u64..got.to_u64()])?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(listing) = listing_opt else { return 0u32 }
+
+    let applied: u32 = 0u32
+    let s: u8 = 0u8
+    while s < 36u8 {
+        let id: str = sprite_resource_id(s)
+        let depth: u32 = find_sprite_stack_depth(listing, id)
+        if depth > 1u32 {
+            let top_idx: u32 = depth - 1u32
+            let pneed: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_CLIENT, id, top_idx, mut probe)
+            if pneed > 0i64 && pneed <= 65_536i64 {
+                let pbuf: Vec<u8> = Vec.filled<u8>(pneed.to_u64(), 0u8)
+                let pgot: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_CLIENT, id, top_idx, mut pbuf)
+                if pgot > 0i64 && pgot <= pneed {
+                    let img_opt: Option<image.RgbaImage> = try {
+                        .Some(image.decode_png_rgba8(pbuf.view_of()[0u64..pgot.to_u64()])?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                    let want_sz: u32 = sprite_texel_size(s)
+                    if img_opt is .Some(img) && img.width == want_sz && img.height == want_sz {
+                        let ox: u64 = (s.to_u64() % 8u64) * 16u64
+                        let oy: u64 = (s.to_u64() / 8u64) * 16u64
+                        let sz: u64 = want_sz.to_u64()
+                        let y: u64 = 0u64
+                        while y < sz {
+                            let x: u64 = 0u64
+                            while x < sz {
+                                let src: u64 = (y * sz + x) * 4u64
+                                let dst: u64 = ((oy + y) * 128u64 + (ox + x)) * 4u64
+                                rgba[dst] = img.pixels[src]
+                                rgba[dst + 1u64] = img.pixels[src + 1u64]
+                                rgba[dst + 2u64] = img.pixels[src + 2u64]
+                                rgba[dst + 3u64] = img.pixels[src + 3u64]
+                                x += 1u64
+                            }
+                            y += 1u64
+                        }
+                        applied += 1u32
+                    }
+                }
+            }
+        }
+        s += 1u8
+    }
+    applied
+}
+
+priv fn ensure_atlas_uploaded(mut st: LiveState) -> u32 needs { marrow.Core, marrow.Gpu, marrow.Data } {
+    if st.atlas_dirty {
+        if st.atlas_tex_id != 0u32 {
+            let _ok: bool = marrow.Gpu.tex_destroy(st.atlas_tex_id)
+            st.atlas_tex_id = 0u32
+        }
+        st.atlas_dirty = false
+        st.atlas_upload_failed = false
+    }
     if st.atlas_tex_id != 0u32 || st.atlas_upload_failed {
         return st.atlas_tex_id
     }
     let rgba: Vec<u8> = build_atlas_rgba8()
+    let overrides: u32 = apply_resource_pack_overrides(mut rgba)
     // `flags = 0` selects nearest-neighbor, clamp-to-edge (`MRHI_HANDLE_SAMPLER_NEAREST`).
     let tid: u32 = marrow.Gpu.texture_upload_rgba8(ATLAS_SIZE, ATLAS_SIZE, rgba.view_of(), 0u32)
     if tid == 0u32 {
@@ -117,9 +235,38 @@ priv fn ensure_atlas_uploaded(mut st: LiveState) -> u32 needs { marrow.Core, mar
         marrow.Core.log(marrow.LogLevel.Warn, "visuality: failed to upload 128x128 particle sprite atlas")
     } else {
         st.atlas_tex_id = tid
-        marrow.Core.log(marrow.LogLevel.Info, "visuality: uploaded 128x128 particle atlas (tex_id=${tid})")
+        marrow.Core.log(marrow.LogLevel.Info, "visuality: uploaded 128x128 particle atlas (tex_id=${tid}, overrides=${overrides})")
     }
     tid
+}
+
+priv fn reconcile_config_screen(mut st: LiveState) needs { marrow.Ui } {
+    if st.config_screen.pending_open {
+        if !marrow.Ui.gui_screen_open() {
+            if marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
+                let copy: Config = clone_config(st.config)
+                st.config_screen.begin_open(copy)
+            }
+        } else if st.config_screen.pending_ticks > 0u8 {
+            st.config_screen.pending_ticks -= 1u8
+        } else {
+            st.config_screen.pending_open = false
+        }
+    }
+    if st.config_screen.open {
+        let host_open: bool = marrow.Ui.gui_screen_open()
+        let sid: u32 = marrow.Ui.gui_screen_id()
+        let is_ours: bool = sid == CONFIG_SCREEN_ID.to_u32() || (sid == 0u32 && !st.pause_screen_open)
+        if host_open && is_ours {
+            st.config_screen.host_seen_open = true
+        } else if st.config_screen.host_seen_open {
+            st.config_screen.reset()
+        } else if st.config_screen.open_grace_ticks > 0u8 {
+            st.config_screen.open_grace_ticks -= 1u8
+        } else {
+            st.config_screen.reset()
+        }
+    }
 }
 
 /// One-time initialization hook (`.Init`).
@@ -137,10 +284,14 @@ pub fn on_init() needs { marrow.Core, marrow.Save } {
     marrow.Core.log(marrow.LogLevel.Info, "Visuality initialized (unofficial Marrow port of 0.8.0+26.4)")
 }
 
-/// One-time shutdown hook (`.Shutdown`). Releases the GPU atlas texture and drops mod state.
+/// One-time shutdown hook (`.Shutdown`). Clears particle filter, releases GPU atlas, and drops state.
 pub fn on_shutdown() needs { marrow.Core, marrow.Gpu } {
     if try_claim_state() is .Some(lease) {
         let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        if sl[0u64].slime_filter_active {
+            let _cf: bool = sync_slime_filter(sl[0u64].known, false)
+            sl[0u64].slime_filter_active = false
+        }
         if sl[0u64].atlas_tex_id != 0u32 {
             let _ok: bool = marrow.Gpu.tex_destroy(sl[0u64].atlas_tex_id)
             sl[0u64].atlas_tex_id = 0u32
@@ -163,6 +314,42 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
     sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
 }
 
+/// Screen lifecycle hook (`.ScreenLifecycle`). Opens the config screen when Mod Menu
+/// (or another caller) dispatches `SCREEN_EVENT_OPEN_CONFIG` for `visuality`.
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Save } {
+    let .Some(ev) = marrow.Ui.screen_event() else {
+        return
+    }
+    if ev.kind != marrow.SCREEN_EVENT_OPEN_CONFIG {
+        return
+    }
+    let target: str = marrow.Core.command_text()
+    let self_hash: u64 = prim.id_hash_full(MOD_ID)
+    let is_self: bool = target == MOD_ID
+        || ev.target_mod_hash == self_hash
+        || (target.is_empty() && ev.target_mod_hash == 0u64)
+    if !is_self {
+        return
+    }
+    let .Some(lease) = claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if !sl[0u64].config_loaded {
+        let cfg: Config = load_config()
+        sl[0u64].apply_config(move cfg)
+    }
+    let flags: u32 = marrow.SCREEN_FLAG_ALLOW_OVER_MENU
+        | marrow.SCREEN_FLAG_PAUSE
+        | marrow.SCREEN_FLAG_MENU_BG
+    if marrow.Ui.open_local_screen_ex(CONFIG_SCREEN_ID, flags) {
+        let copy: Config = clone_config(sl[0u64].config)
+        sl[0u64].config_screen.begin_open(copy)
+        sl[0u64].config_screen.opened_from_menu = (ev.flags & marrow.SCREEN_EV_IN_WORLD) == 0u32
+    }
+}
+
 /// Fixed-rate 20 Hz client tick hook (`.ClientTick`).
 pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.WorldRead, marrow.Data, marrow.Save } {
     let .Some(lease) = claim_state() else {
@@ -177,48 +364,49 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.World
     sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
 
     let .Some(vitals) = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) else {
-        if sl[0u64].in_world || sl[0u64].config_screen.open || sl[0u64].config_screen.pending_open {
+        if sl[0u64].in_world {
             sl[0u64].reset_session()
+        } else if sl[0u64].config_screen.open && sl[0u64].config_screen.opened_from_menu {
+            reconcile_config_screen(mut sl[0u64])
+        } else if sl[0u64].config_screen.open || sl[0u64].config_screen.pending_open {
+            sl[0u64].config_screen.reset()
         }
         return
     }
 
     let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
     if !sl[0u64].in_world || sl[0u64].last_dim != dim {
+        let was_in_world: bool = sl[0u64].in_world
         sl[0u64].pool.clear()
         sl[0u64].hit_cooldowns.clear()
         sl[0u64].block_cache.invalidate()
         sl[0u64].tags_ready = false
+        sl[0u64].last_dmg_seq = 0u64
+        if !was_in_world {
+            // Host clears per-mod particle filters on disconnect; re-sync on world join.
+            sl[0u64].slime_filter_synced = false
+            sl[0u64].slime_filter_active = false
+            sl[0u64].appearance_epoch_seen = false
+        }
         sl[0u64].in_world = true
         sl[0u64].last_dim = dim
         sl[0u64].world_ticks = 0u64
     }
 
-    // Handle deferred `/visuality` config-screen open and reconcile external closes.
-    if sl[0u64].config_screen.pending_open {
-        if !marrow.Ui.gui_screen_open() {
-            if marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
-                let copy: Config = clone_config(sl[0u64].config)
-                sl[0u64].config_screen.begin_open(copy)
-            }
-        } else if sl[0u64].config_screen.pending_ticks > 0u8 {
-            sl[0u64].config_screen.pending_ticks -= 1u8
-        } else {
-            sl[0u64].config_screen.pending_open = false
-        }
-    }
-    if sl[0u64].config_screen.open {
-        let host_open: bool = marrow.Ui.gui_screen_open()
-        let sid: u32 = marrow.Ui.gui_screen_id()
-        if host_open && (sid == CONFIG_SCREEN_ID.to_u32() || sid == 0u32) && !sl[0u64].pause_screen_open {
-            sl[0u64].config_screen.host_seen_open = true
-        } else if sl[0u64].config_screen.host_seen_open {
-            sl[0u64].config_screen.reset()
-        } else if sl[0u64].config_screen.open_grace_ticks > 0u8 {
-            sl[0u64].config_screen.open_grace_ticks -= 1u8
-        } else {
-            sl[0u64].config_screen.reset()
-        }
+    reconcile_config_screen(mut sl[0u64])
+
+    // Detect `F3+T` resource reload via `WorldRead.appearance_epoch()`.
+    let epoch: u64 = marrow.WorldRead.appearance_epoch()
+    if !sl[0u64].appearance_epoch_seen {
+        sl[0u64].last_appearance_epoch = epoch
+        sl[0u64].appearance_epoch_seen = true
+    } else if epoch != sl[0u64].last_appearance_epoch {
+        sl[0u64].last_appearance_epoch = epoch
+        sl[0u64].block_cache.invalidate()
+        sl[0u64].atlas_dirty = true
+        sl[0u64].particles_reg_loaded = false
+        sl[0u64].stats.reloads += 1u64
+        marrow.Core.log(marrow.LogLevel.Info, "visuality: resource reload detected (epoch=${epoch})")
     }
 
     // Refresh block-state cache once vanilla MTAG tags appear, and every 200 ticks for `/reload`.
@@ -236,17 +424,67 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.World
     } else if wt > 0u64 && (wt % 200u64) == 0u64 {
         sl[0u64].block_cache.invalidate()
     }
+    if !sl[0u64].particles_reg_loaded && (wt % 20u64) == 0u64 {
+        let rh: u64 = sl[0u64].known.reg_particle_type
+        if load_known_particle_hashes(rh, mut sl[0u64].known_particles) {
+            sl[0u64].particles_reg_loaded = true
+        }
+    }
 
-    // Note: exact `Minecraft.isPaused()` (including multiplayer non-pausing PauseScreen
-    // and F3+Esc/OptionsScreen) and `Options.particles()` await `GAP-VIS-01`.
+    // Read live `Options.particles()` (`ALL=0`, `DECREASED=1`, `MINIMAL=2`).
+    let p_opt: i32 = marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_PARTICLES) ?? marrow.PARTICLE_STATUS_ALL
+    let status: ParticleStatus = particle_status_from_i32(p_opt)
+    sl[0u64].particle_status = status
+
+    // Read live `CameraState` (third-person + `Minecraft.isPaused()`).
+    let cam_state: marrow.CameraState = marrow.Gpu.camera_state()
+    let cam_paused: bool = (cam_state.flags & marrow.CAMERA_FLAG_PAUSED) != 0u8
+    let hud_paused: bool = match marrow.Ui.hud_bars() {
+        .Some(b) => (b.flags & marrow.HUD_BAR_FLAG_PAUSED) != 0u32,
+        .None => false,
+    }
+    let is_paused: bool = cam_paused || hud_paused
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    if is_paused && !sl[0u64].is_paused {
+        sl[0u64].paused_partial_tick = if std.f32.is_finite(cam.partial_tick) {
+            math.clamp_f32(cam.partial_tick, 0.0f32, 1.0f32)
+        } else {
+            0.0f32
+        }
+    }
+    sl[0u64].is_paused = is_paused
+
+    // Live-preview toggles while the config screen is open.
+    let cfg_open: bool = sl[0u64].config_screen.open
+    let slime_en: bool = if cfg_open { sl[0u64].config_screen.draft.slime_enabled } else { sl[0u64].config.slime_enabled }
+    let charge_en: bool = if cfg_open { sl[0u64].config_screen.draft.charge_enabled } else { sl[0u64].config.charge_enabled }
+    let soul_en: bool = if cfg_open { sl[0u64].config_screen.draft.soul_enabled } else { sl[0u64].config.soul_enabled }
+    let hit_en: bool = if cfg_open { sl[0u64].config_screen.draft.hit_particles_enabled } else { sl[0u64].config.hit_particles_enabled }
+    let blocks_en: bool = if cfg_open { sl[0u64].config_screen.draft.shiny_blocks_enabled } else { sl[0u64].config.shiny_blocks_enabled }
+    let armor_en: bool = if cfg_open { sl[0u64].config_screen.draft.shiny_armor_enabled } else { sl[0u64].config.shiny_armor_enabled }
+    let wc_cfg: WaterCirclesConfig = if cfg_open { sl[0u64].config_screen.draft.water_circles } else { sl[0u64].config.water_circles }
+    let kh: KnownHashes = sl[0u64].known
+
+    // Keep the `minecraft:item_slime` intercept filter synchronized with `slimeEnabled`.
+    if !sl[0u64].slime_filter_synced || sl[0u64].slime_filter_active != slime_en {
+        if sync_slime_filter(kh, slime_en) {
+            sl[0u64].slime_filter_active = slime_en
+            sl[0u64].slime_filter_synced = true
+        }
+    }
+
     let winfo: Option<marrow.WorldInfo> = marrow.WorldRead.world_info(dim)
     sl[0u64].light_env = light_env_from_world(dim, winfo)
+
+    // Pause particle simulation and all 7 triggers when `Minecraft.isPaused()` is true.
+    if is_paused {
+        return
+    }
 
     let player_pos: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
     if !std.f64.is_finite(player_pos.x) || !std.f64.is_finite(player_pos.y) || !std.f64.is_finite(player_pos.z) {
         return
     }
-    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
     let cam_pos: marrow.Vec3d = if std.f64.is_finite(cam.x) && std.f64.is_finite(cam.y) && std.f64.is_finite(cam.z)
         && (cam.x != 0.0f64 || cam.y != 0.0f64 || cam.z != 0.0f64)
     {
@@ -254,79 +492,107 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.World
     } else {
         marrow.Vec3d { x: player_pos.x, y: player_pos.y + 1.62f64, z: player_pos.z }
     }
-    let cam_state: marrow.CameraState = marrow.Gpu.camera_state()
     let is_first_person: bool = cam_state.camera_type == marrow.CAMERA_TYPE_FIRST_PERSON
-
-    // Live-preview toggles when the config screen is open.
-    let soul_en: bool = if sl[0u64].config_screen.open { sl[0u64].config_screen.draft.soul_enabled } else { sl[0u64].config.soul_enabled }
-    let blocks_en: bool = if sl[0u64].config_screen.open { sl[0u64].config_screen.draft.shiny_blocks_enabled } else { sl[0u64].config.shiny_blocks_enabled }
-    let armor_en: bool = if sl[0u64].config_screen.open { sl[0u64].config_screen.draft.shiny_armor_enabled } else { sl[0u64].config.shiny_armor_enabled }
-    let status: ParticleStatus = sl[0u64].particle_status
-    let kh: KnownHashes = sl[0u64].known
 
     sl[0u64].pool.begin_tick()
     sl[0u64].hit_cooldowns.tick()
 
     tick_particles_and_triggers(
-        mut sl[0u64], dim, player_pos, vitals, is_first_person,
-        soul_en, blocks_en, armor_en, cam_pos, status, kh,
+        mut sl[0u64], dim, winfo, player_pos, vitals, is_first_person,
+        slime_en, charge_en, soul_en, hit_en, blocks_en, armor_en, wc_cfg,
+        cam_pos, status, kh,
     )
 }
 
 priv fn tick_particles_and_triggers(
     mut st: LiveState,
     dim: i32,
+    winfo: Option<marrow.WorldInfo>,
     player_pos: marrow.Vec3d,
     vitals: marrow.PlayerVitals,
     is_first_person: bool,
+    slime_en: bool,
+    charge_en: bool,
     soul_en: bool,
+    hit_en: bool,
     blocks_en: bool,
     armor_en: bool,
+    wc_cfg: WaterCirclesConfig,
     cam_pos: marrow.Vec3d,
     status: ParticleStatus,
     kh: KnownHashes,
-) needs { marrow.WorldRead, marrow.Data } {
-    // Step existing particles before spawning new ones (matches vanilla `ParticleEngine.tick`).
+) needs { marrow.WorldRead, marrow.Data, marrow.Gpu } {
     let rng: JavaRandom = st.rng
-    st.pool.tick_live(dim, mut st.block_cache, kh, st.regs.shiny_blocks, mut rng)
+    let stats: SpawnStats = st.stats
 
-    // 1. `BlockMixin.animateTick` (soul sand/soil + shiny blocks).
+    // Step existing particles before spawning new ones (matches vanilla `ParticleEngine.tick`).
+    st.pool.tick_live(dim, mut st.block_cache, kh, st.regs.shiny_blocks, mut rng)
+    let prev_count: u64 = st.pool.count
+
+    // 1. `CirclesOnWaterEvent` (rain ripples on open water, `START_LEVEL_TICK`).
+    run_water_circles_live(
+        mut st.pool, mut st.block_cache, mut stats, kh, st.regs.shiny_blocks,
+        wc_cfg, dim, winfo, player_pos, vitals, false, cam_pos, status, mut rng,
+    )
+
+    // 2. `BlockMixin.animateTick` (soul sand/soil + shiny blocks).
     run_animate_tick_live(
-        mut st.pool, mut st.block_cache, kh, st.regs.shiny_blocks,
+        mut st.pool, mut st.block_cache, mut stats, kh, st.regs.shiny_blocks,
         dim, player_pos, soul_en, blocks_en, cam_pos, status, mut rng,
     )
 
-    // 2 & 3. `EntityMixin.spawnSprintParticle` (local player) + `LivingEntityMixin.tick` (shiny armor).
+    // 3, 4 & 5. `EntityMixin.spawnSprintParticle`, `LivingEntityMixin.tick` (shiny armor), `CreeperEntityMixin.tick` (charge).
     run_entity_triggers_live(
-        mut st.pool, mut st.block_cache, mut st.entity_buf,
+        mut st.pool, mut st.block_cache, mut stats, mut st.entity_buf,
         kh, st.regs, dim, player_pos, vitals, is_first_person,
-        armor_en, soul_en, cam_pos, status, mut rng,
+        armor_en, soul_en, charge_en, cam_pos, status, mut rng,
     )
 
-    // 4. `CreeperEntityMixin` (charge): awaiting `GAP-VIS-04` (`ENTITY_FLAG_POWERED`).
-    // 5. `LivingEntityMixin.hurtClient` (hitParticles): awaiting `GAP-VIS-02`, `GAP-VIS-03`, `GAP-VIS-04`.
-    // 6. `SlimeEntityMixin` (slime blobs): awaiting `GAP-VIS-04`, `GAP-VIS-05`.
-    // 7. `CirclesOnWaterEvent` (water circles): awaiting `GAP-VIS-01`, `GAP-VIS-04`, `GAP-VIS-06`.
+    // 6. `LivingEntityMixin.hurtClient` / `handleDamageEvent` (hit particles + chicken variants + external particles).
+    let seq: u64 = st.last_dmg_seq
+    run_hit_particles_live(
+        mut st.pool, mut st.hit_cooldowns, mut stats, mut st.dmg_buf, mut seq,
+        st.regs.hit, st.known_particles.view_of(), kh, hit_en, cam_pos, status, mut rng,
+    )
+    st.last_dmg_seq = seq
+
+    // 7. `SlimeEntityMixin` (intercepted `minecraft:item_slime` -> `small/medium/big_slime_blob`).
+    run_slime_intercepts_live(
+        mut st.pool, mut stats, mut st.intercept_buf,
+        kh, slime_en, cam_pos, status, mut rng,
+    )
+
+    // Populate initial world light for newly spawned non-fullbright particles.
+    if st.pool.count > prev_count {
+        st.pool.refresh_light_range(dim, prev_count)
+    }
 
     st.rng = rng
+    st.stats = stats
 }
 
 /// Post-world 3D render hook (`.WorldRenderInstanced`).
-/// Uploads the 128x128 sprite atlas once and submits all active particles in one `Gpu.vfx_draw`.
-pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu } {
+/// Uploads the 128x128 sprite atlas once (or after `F3+T`) and submits all active particles in one `Gpu.vfx_draw`.
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu, marrow.Data } {
     let .Some(lease) = try_claim_state() else {
         return
     }
     defer release_state(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
-    if !sl[0u64].in_world || sl[0u64].pool.count == 0u64 {
+    if !sl[0u64].in_world {
+        return
+    }
+    if sl[0u64].pool.count == 0u64 && !sl[0u64].atlas_dirty {
         return
     }
     let tid: u32 = ensure_atlas_uploaded(mut sl[0u64])
-    if tid == 0u32 {
+    if tid == 0u32 || sl[0u64].pool.count == 0u64 {
         return
     }
     let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    if sl[0u64].is_paused {
+        cam.partial_tick = sl[0u64].paused_partial_tick
+    }
     let lenv: LightEnv = sl[0u64].light_env
     let quads: u64 = sl[0u64].pool.build_vfx_batch(cam, lenv)
     if quads == 0u64 {
@@ -380,6 +646,14 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, 
     }
 }
 
+priv fn status_name(s: ParticleStatus) -> str {
+    match s {
+        .All => "ALL",
+        .Decreased => "DECREASED",
+        .Minimal => "MINIMAL",
+    }
+}
+
 /// Client-only `/visuality` command hook (`.ClientCommand`). Never forwarded to the server.
 pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.Save } {
     let cmd: ClientCommand = parse_client_command(marrow.Core.command_text())
@@ -421,13 +695,12 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.Save } {
         .Status => {
             let live: u64 = sl[0u64].pool.count
             let tot: u64 = sl[0u64].pool.total_spawned
-            let drop: u64 = sl[0u64].pool.total_dropped
+            let st: SpawnStats = sl[0u64].stats
+            let ps: str = status_name(sl[0u64].particle_status)
             let sb: bool = sl[0u64].config.shiny_blocks_enabled
-            let sa: bool = sl[0u64].config.shiny_armor_enabled
-            let so: bool = sl[0u64].config.soul_enabled
-            let tr: bool = sl[0u64].tags_ready
+            let sf: bool = sl[0u64].slime_filter_active
             let tid: u32 = sl[0u64].atlas_tex_id
-            let msg: str = "[Visuality] live=${live} spawned=${tot} dropped=${drop} tags=${tr} atlas=${tid} blocks=${sb} armor=${sa} soul=${so}"
+            let msg: str = "[Visuality] live=${live} tot=${tot} opt=${ps} blk=${st.sparkle_blk} arm=${st.sparkle_arm} soul=${st.soul} chg=${st.charge} hit=${st.hit}/${st.hit_ext} slm=${st.slime} wtr=${st.water} rld=${st.reloads} flt=${sf} blocks=${sb} tex=${tid}"
             let _m: bool = marrow.Ui.add_client_message(msg, marrow.CLIENT_MSG_SYSTEM)
             marrow.Core.log(marrow.LogLevel.Info, msg)
         },
