@@ -1,0 +1,397 @@
+namespace visuality
+
+// Exact particle definitions, constants, sprite-frame mappings, and declarative
+// `MCNT` `TBL_PARTICLE` registration matching upstream `VisualityParticles`,
+// `SlimeColors`, and `ColorsUtils` (`0.8.0+26.4`).
+
+/// Total number of `SimpleParticleType` entries registered by Visuality.
+pub const PARTICLE_TYPE_COUNT: u32 = 13u32
+
+/// Upstream `SlimeColors.VANILLA` (`0x88FF79`, decimal `8978297`).
+pub const SLIME_COLOR_VANILLA: u32 = 8978297u32
+
+/// Upstream `ColorsUtils.RED` (`0xFF5E6F`, decimal `16735855`).
+pub const RAINBOW_RED: u32 = 16735855u32
+/// Upstream `ColorsUtils.ORANGE` (`0xFF9A51`, decimal `16751185`).
+pub const RAINBOW_ORANGE: u32 = 16751185u32
+/// Upstream `ColorsUtils.YELLOW` (`0xF8FF74`, decimal `16318324`).
+pub const RAINBOW_YELLOW: u32 = 16318324u32
+/// Upstream `ColorsUtils.GREEN` (`0x6BFF7B`, decimal `7077755`).
+pub const RAINBOW_GREEN: u32 = 7077755u32
+/// Upstream `ColorsUtils.BLUE` (`0x7DCFFF`, decimal `8245247`).
+pub const RAINBOW_BLUE: u32 = 8245247u32
+/// Upstream `ColorsUtils.PURPLE` (`0xFF98EF`, decimal `16750831`).
+pub const RAINBOW_PURPLE: u32 = 16750831u32
+
+/// Vanilla `ClientLevel.doAddParticle` squared distance cutoff (`32.0 * 32.0`).
+pub const PARTICLE_MAX_DIST_SQ: f64 = 1024.0f64
+
+/// Vanilla `Level.isRaining()` threshold on `getRainLevel(1.0f)`.
+pub const RAIN_LEVEL_THRESHOLD: f32 = 0.2f32
+
+/// Vanilla `ClientLevel.animateTick` sample iterations per radius (`16` and `32`).
+pub const ANIMATE_TICK_SAMPLES: u32 = 667u32
+
+/// Vanilla `BlockTags.WITHER_SUMMON_BASE_BLOCKS` identifier (without `#`).
+pub const TAG_WITHER_SUMMON_BASE: str = "minecraft:wither_summon_base_blocks"
+
+/// Default vanilla water tint (`0x3F76E4`) used only when a biome has no tint record.
+pub const DEFAULT_WATER_RGB: u32 = 0x003F_76E4u32
+
+/// All 13 registered `visuality:*` particle types in upstream `VisualityParticles` order.
+@derive(Copy, Eq)
+pub enum ParticleKind {
+    /// `visuality:sparkle` (`SparkleParticle`, fullbright 6-frame glint).
+    Sparkle
+    /// `visuality:bone` (`SolidFallingParticle`, 1 frame).
+    Bone
+    /// `visuality:wither_bone` (`SolidFallingParticle`, 1 frame).
+    WitherBone
+    /// `visuality:feather` (`FeatherParticle`, temperate chicken, 1 frame).
+    Feather
+    /// `visuality:cold_feather` (`FeatherParticle`, cold chicken, 1 frame).
+    ColdFeather
+    /// `visuality:warm_feather` (`FeatherParticle`, warm chicken, 1 frame).
+    WarmFeather
+    /// `visuality:small_slime_blob` (`SlimeParticle`, size 1, 2 random frames).
+    SmallSlimeBlob
+    /// `visuality:medium_slime_blob` (`SlimeParticle`, size 2, 3 random frames).
+    MediumSlimeBlob
+    /// `visuality:big_slime_blob` (`SlimeParticle`, size >= 3, 3 random frames).
+    BigSlimeBlob
+    /// `visuality:charge` (`ChargeParticle`, 7-slot blinking spark sequence).
+    Charge
+    /// `visuality:water_circle` (`WaterCircleParticle`, flat horizontal 5-frame ripple).
+    WaterCircle
+    /// `visuality:emerald` (`SolidFallingParticle`, 1 frame).
+    Emerald
+    /// `visuality:soul` (`SoulParticle`, 11-frame rising soul-sand wisp).
+    Soul
+}
+
+/// Mirror of `net.minecraft.server.level.ParticleStatus` (`Options.particles()`).
+@derive(Copy, Eq)
+pub enum ParticleStatus {
+    /// Emit all particles within range (`0`).
+    All
+    /// Drop roughly 1 in 3 non-forced particles (`1`).
+    Decreased
+    /// Suppress all non-forced particles (`2`).
+    Minimal
+}
+
+/// Mirror of `net.minecraft.world.entity.animal.chicken.ChickenVariants`.
+@derive(Copy, Eq)
+pub enum ChickenVariantKind {
+    /// `minecraft:temperate` (or unknown/default).
+    Temperate
+    /// `minecraft:warm`.
+    Warm
+    /// `minecraft:cold`.
+    Cold
+}
+
+/// Converts a raw `ParticleStatus` ordinal (`0..=2`) to `ParticleStatus` (defaults to `.All`).
+@budget(max_heap_allocs: 0)
+pub fn particle_status_from_i32(v: i32) -> ParticleStatus {
+    if v == 1i32 {
+        .Decreased
+    } else if v == 2i32 {
+        .Minimal
+    } else {
+        .All
+    }
+}
+
+/// Returns one of the 6 upstream `ColorsUtils.RAINBOW` RGB values chosen uniformly via `rng`.
+@budget(max_heap_allocs: 0)
+pub fn random_rainbow_color(mut rng: JavaRandom) -> u32 {
+    let idx: i32 = rng.next_int(6i32)
+    match idx {
+        0i32 => RAINBOW_RED,
+        1i32 => RAINBOW_ORANGE,
+        2i32 => RAINBOW_YELLOW,
+        3i32 => RAINBOW_GREEN,
+        4i32 => RAINBOW_BLUE,
+        _ => RAINBOW_PURPLE,
+    }
+}
+
+/// Returns the registry path (without `visuality:`) for `kind`.
+@budget(max_heap_allocs: 0)
+pub fn particle_kind_path(kind: ParticleKind) -> str {
+    match kind {
+        .Sparkle => "sparkle",
+        .Bone => "bone",
+        .WitherBone => "wither_bone",
+        .Feather => "feather",
+        .ColdFeather => "cold_feather",
+        .WarmFeather => "warm_feather",
+        .SmallSlimeBlob => "small_slime_blob",
+        .MediumSlimeBlob => "medium_slime_blob",
+        .BigSlimeBlob => "big_slime_blob",
+        .Charge => "charge",
+        .WaterCircle => "water_circle",
+        .Emerald => "emerald",
+        .Soul => "soul",
+    }
+}
+
+/// Returns the full `visuality:<path>` identifier for `kind`.
+@budget(max_heap_allocs: 0)
+pub fn particle_kind_id(kind: ParticleKind) -> str {
+    match kind {
+        .Sparkle => "visuality:sparkle",
+        .Bone => "visuality:bone",
+        .WitherBone => "visuality:wither_bone",
+        .Feather => "visuality:feather",
+        .ColdFeather => "visuality:cold_feather",
+        .WarmFeather => "visuality:warm_feather",
+        .SmallSlimeBlob => "visuality:small_slime_blob",
+        .MediumSlimeBlob => "visuality:medium_slime_blob",
+        .BigSlimeBlob => "visuality:big_slime_blob",
+        .Charge => "visuality:charge",
+        .WaterCircle => "visuality:water_circle",
+        .Emerald => "visuality:emerald",
+        .Soul => "visuality:soul",
+    }
+}
+
+/// Parses a canonical `visuality:<path>` identifier into `ParticleKind`, or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn particle_kind_from_id(id: str) -> Option<ParticleKind> {
+    if id == "visuality:sparkle" {
+        .Some(.Sparkle)
+    } else if id == "visuality:bone" {
+        .Some(.Bone)
+    } else if id == "visuality:wither_bone" {
+        .Some(.WitherBone)
+    } else if id == "visuality:feather" {
+        .Some(.Feather)
+    } else if id == "visuality:cold_feather" {
+        .Some(.ColdFeather)
+    } else if id == "visuality:warm_feather" {
+        .Some(.WarmFeather)
+    } else if id == "visuality:small_slime_blob" {
+        .Some(.SmallSlimeBlob)
+    } else if id == "visuality:medium_slime_blob" {
+        .Some(.MediumSlimeBlob)
+    } else if id == "visuality:big_slime_blob" {
+        .Some(.BigSlimeBlob)
+    } else if id == "visuality:charge" {
+        .Some(.Charge)
+    } else if id == "visuality:water_circle" {
+        .Some(.WaterCircle)
+    } else if id == "visuality:emerald" {
+        .Some(.Emerald)
+    } else if id == "visuality:soul" {
+        .Some(.Soul)
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` when `kind` renders at full brightness (`0x00F000F0`, `SparkleParticle`).
+@budget(max_heap_allocs: 0)
+pub fn particle_kind_is_fullbright(kind: ParticleKind) -> bool {
+    kind == ParticleKind.Sparkle
+}
+
+/// Returns `true` when `kind` renders as a flat horizontal quad (`Axis.XP.rotationDegrees(-90)`).
+@budget(max_heap_allocs: 0)
+pub fn particle_kind_is_flat_horizontal(kind: ParticleKind) -> bool {
+    kind == ParticleKind.WaterCircle
+}
+
+/// Computes the vanilla `MutableSpriteSet.get(age, lifetime)` frame index:
+/// `age * (count - 1) / lifetime`, clamped to `0..count`.
+@budget(max_heap_allocs: 0)
+pub fn sprite_frame_for_age(age: i32, lifetime: i32, count: u32) -> u32 {
+    if count <= 1u32 || lifetime <= 0i32 || age <= 0i32 {
+        return 0u32
+    }
+    let a: u64 = age.to_u64()
+    let l: u64 = lifetime.to_u64()
+    let max_idx: u64 = (count - 1u32).to_u64()
+    let idx: u64 = (a * max_idx) / l
+    if idx > max_idx { max_idx.to_u32() } else { idx.to_u32() }
+}
+
+/// Resolves the atlas sprite slot (`0..35`) for `kind` given `age`, `lifetime`,
+/// and the spawn-time random `variant_sprite` (used by `SlimeParticle`).
+@budget(max_heap_allocs: 0)
+pub fn sprite_for_particle(kind: ParticleKind, age: i32, lifetime: i32, variant_sprite: u8) -> u8 {
+    match kind {
+        .Sparkle => {
+            let f: u32 = sprite_frame_for_age(age, lifetime, 6u32)
+            (SPR_SPARKLE_0.to_u32() + f).to_u8()
+        },
+        .Bone => SPR_BONE,
+        .WitherBone => SPR_WITHER_BONE,
+        .Emerald => SPR_EMERALD,
+        .Feather => SPR_FEATHER,
+        .ColdFeather => SPR_COLD_FEATHER,
+        .WarmFeather => SPR_WARM_FEATHER,
+        .SmallSlimeBlob => {
+            if variant_sprite == 0u8 { SPR_BIG_SLIME_BLOB_1 } else { SPR_BIG_SLIME_BLOB_2 }
+        },
+        .MediumSlimeBlob => {
+            if variant_sprite == 0u8 {
+                SPR_BIG_SLIME_BLOB_0
+            } else if variant_sprite == 1u8 {
+                SPR_BIG_SLIME_BLOB_1
+            } else {
+                SPR_BIG_SLIME_BLOB_2
+            }
+        },
+        .BigSlimeBlob => {
+            if variant_sprite == 0u8 {
+                SPR_BIG_SLIME_BLOB_0
+            } else if variant_sprite == 1u8 {
+                SPR_BIG_SLIME_BLOB_1
+            } else {
+                SPR_BIG_SLIME_BLOB_2
+            }
+        },
+        .Charge => {
+            // Matches `assets/visuality/particles/charge.json`:
+            // [charge_0, empty, charge_1, empty, charge_2, empty, charge_3]
+            let f: u32 = sprite_frame_for_age(age, lifetime, 7u32)
+            match f {
+                0u32 => SPR_CHARGE_0,
+                1u32 => SPR_EMPTY,
+                2u32 => SPR_CHARGE_1,
+                3u32 => SPR_EMPTY,
+                4u32 => SPR_CHARGE_2,
+                5u32 => SPR_EMPTY,
+                _ => SPR_CHARGE_3,
+            }
+        },
+        .WaterCircle => {
+            let f: u32 = sprite_frame_for_age(age, lifetime, 5u32)
+            (SPR_WATER_CIRCLE_0.to_u32() + f).to_u8()
+        },
+        .Soul => {
+            let f: u32 = sprite_frame_for_age(age, lifetime, 11u32)
+            (SPR_SOUL_0.to_u32() + f).to_u8()
+        },
+    }
+}
+
+/// Precomputed `xxh64("ns:path", 0)` hashes for well-known vanilla IDs checked on hot paths.
+@derive(Copy, Eq)
+pub struct KnownHashes {
+    /// `minecraft:chicken`
+    pub ent_chicken: u64
+    /// `minecraft:creeper`
+    pub ent_creeper: u64
+    /// `minecraft:slime`
+    pub ent_slime: u64
+    /// `minecraft:zombie`
+    pub ent_zombie: u64
+    /// `minecraft:husk`
+    pub ent_husk: u64
+    /// `minecraft:drowned`
+    pub ent_drowned: u64
+    /// `minecraft:zombie_villager`
+    pub ent_zombie_villager: u64
+    /// `minecraft:zombified_piglin`
+    pub ent_zombified_piglin: u64
+    /// `minecraft:player`
+    pub ent_player: u64
+    /// `minecraft:air`
+    pub blk_air: u64
+    /// `minecraft:cave_air`
+    pub blk_cave_air: u64
+    /// `minecraft:void_air`
+    pub blk_void_air: u64
+    /// `minecraft:water`
+    pub blk_water: u64
+    /// `minecraft:wither_summon_base_blocks` (tag)
+    pub tag_wither_summon_base: u64
+    /// `minecraft:cold` (chicken variant)
+    pub var_chicken_cold: u64
+    /// `minecraft:warm` (chicken variant)
+    pub var_chicken_warm: u64
+}
+
+/// Computes all `KnownHashes` once at state initialization.
+pub fn KnownHashes.new() -> KnownHashes {
+    KnownHashes {
+        ent_chicken: prim.id_hash_full("minecraft:chicken")
+        ent_creeper: prim.id_hash_full("minecraft:creeper")
+        ent_slime: prim.id_hash_full("minecraft:slime")
+        ent_zombie: prim.id_hash_full("minecraft:zombie")
+        ent_husk: prim.id_hash_full("minecraft:husk")
+        ent_drowned: prim.id_hash_full("minecraft:drowned")
+        ent_zombie_villager: prim.id_hash_full("minecraft:zombie_villager")
+        ent_zombified_piglin: prim.id_hash_full("minecraft:zombified_piglin")
+        ent_player: prim.id_hash_full("minecraft:player")
+        blk_air: prim.id_hash_full("minecraft:air")
+        blk_cave_air: prim.id_hash_full("minecraft:cave_air")
+        blk_void_air: prim.id_hash_full("minecraft:void_air")
+        blk_water: prim.id_hash_full("minecraft:water")
+        tag_wither_summon_base: prim.id_hash_full(TAG_WITHER_SUMMON_BASE)
+        var_chicken_cold: prim.id_hash_full("minecraft:cold")
+        var_chicken_warm: prim.id_hash_full("minecraft:warm")
+    }
+}
+
+/// Returns `true` when `type_hash` is a vanilla `Zombie` subclass (`instanceof Zombie`).
+@budget(max_heap_allocs: 0)
+pub fn is_zombie_type(kh: KnownHashes, type_hash: u64) -> bool {
+    type_hash == kh.ent_zombie
+        || type_hash == kh.ent_husk
+        || type_hash == kh.ent_drowned
+        || type_hash == kh.ent_zombie_villager
+        || type_hash == kh.ent_zombified_piglin
+}
+
+/// Maps a chicken variant registry-key hash to `ChickenVariantKind`.
+@budget(max_heap_allocs: 0)
+pub fn chicken_variant_from_hash(kh: KnownHashes, variant_hash: u64) -> ChickenVariantKind {
+    if variant_hash == kh.var_chicken_cold {
+        .Cold
+    } else if variant_hash == kh.var_chicken_warm {
+        .Warm
+    } else {
+        .Temperate
+    }
+}
+
+priv fn make_part_def(color_rgba: u32, size: f32, gravity: f32, lifetime_ticks: u16, flags: u32) -> content.ParticleDef {
+    content.ParticleDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        color_rgba: color_rgba
+        size: size
+        gravity: gravity
+        lifetime_ticks: lifetime_ticks
+        tex_id: 0u32
+        flags: flags
+    }
+}
+
+/// Registers all 13 `visuality:*` `SimpleParticleType` entries into `MCNT` `TBL_PARTICLE`.
+///
+/// Harvested automatically by `marrow fuse --compile`. Sizes represent the mean
+/// `SingleQuadParticle` base `quadSize` (`0.15`) multiplied by each upstream subclass's
+/// mean `scale(...)` factor so `/particle visuality:<name>` matches in-world scale.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    let phys: u32 = content.PART_FLAG_PHYSICS
+    let bright: u32 = content.PART_FLAG_FULLBRIGHT
+    pack.add_particle(RESOURCE_NS, "sparkle", make_part_def(0xFFFF_FFFFu32, 0.165f32, 0.0f32, 7u16, bright))
+    pack.add_particle(RESOURCE_NS, "bone", make_part_def(0xFFFF_FFFFu32, 0.20f32, 0.6f32, 28u16, phys))
+    pack.add_particle(RESOURCE_NS, "wither_bone", make_part_def(0xFFFF_FFFFu32, 0.20f32, 0.6f32, 28u16, phys))
+    pack.add_particle(RESOURCE_NS, "feather", make_part_def(0xFFFF_FFFFu32, 0.165f32, 0.2f32, 28u16, phys))
+    pack.add_particle(RESOURCE_NS, "cold_feather", make_part_def(0xFFFF_FFFFu32, 0.165f32, 0.2f32, 28u16, phys))
+    pack.add_particle(RESOURCE_NS, "warm_feather", make_part_def(0xFFFF_FFFFu32, 0.165f32, 0.2f32, 28u16, phys))
+    pack.add_particle(RESOURCE_NS, "small_slime_blob", make_part_def(0xFFFF_FFCCu32, 0.19f32, 1.0f32, 13u16, phys))
+    pack.add_particle(RESOURCE_NS, "medium_slime_blob", make_part_def(0xFFFF_FFCCu32, 0.19f32, 1.0f32, 13u16, phys))
+    pack.add_particle(RESOURCE_NS, "big_slime_blob", make_part_def(0xFFFF_FFCCu32, 0.34f32, 1.0f32, 13u16, phys))
+    pack.add_particle(RESOURCE_NS, "charge", make_part_def(0xFFFF_FFFFu32, 0.1875f32, 0.0f32, 10u16, 0u32))
+    pack.add_particle(RESOURCE_NS, "water_circle", make_part_def(0x3F76_E4FFu32, 0.375f32, 0.0f32, 6u16, 0u32))
+    pack.add_particle(RESOURCE_NS, "emerald", make_part_def(0xFFFF_FFFFu32, 0.20f32, 0.6f32, 28u16, phys))
+    pack.add_particle(RESOURCE_NS, "soul", make_part_def(0xFFFF_FFFFu32, 0.525f32, -0.05f32, 18u16, phys))
+}

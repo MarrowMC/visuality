@@ -1,0 +1,612 @@
+namespace visuality
+
+// Native Minecraft-styled 4-tab configuration screen covering every option in
+// upstream `visuality.config.VisualityClothConfig` (`0.8.0+26.4`):
+//   - `General`: 8 boolean toggles + 2 integer fields (`density`, `radius`)
+//   - `Hit`: editable `hitParticleEntries` (`entity/particle`)
+//   - `Armor`: editable `shinyArmorEntries` (`ns:item` or `#ns:tag`)
+//   - `Blocks`: editable `shinyBlockEntries` (`ns:block` or `#ns:tag`)
+//
+// Built with `kit_vanilla` SDK widgets: sharp 0 px corners, tactile 9-slice
+// beveled dark-slate panel, physically fused top stone tabs, one recessed inset
+// well with flat rows and chunky pixel scrollbar, two-step `Escape`, backdrop
+// click capture, and HUD exclusion rectangle. Opened via `/visuality [config]`.
+
+/// Local `MarrowScreen` identifier for the Visuality config screen (`"VS"`).
+pub const CONFIG_SCREEN_ID: u16 = 0x5653u16
+
+/// Ticks to wait after `/visuality` if a transient screen has not closed yet.
+pub const CONFIG_OPEN_MAX_WAIT_TICKS: u8 = 10u8
+
+/// Tab index: `General` (toggles + water circle density/radius).
+pub const TAB_GENERAL: u32 = 0u32
+/// Tab index: `Hit` (`hitParticleEntries`).
+pub const TAB_HIT: u32 = 1u32
+/// Tab index: `Armor` (`shinyArmorEntries`).
+pub const TAB_ARMOR: u32 = 2u32
+/// Tab index: `Blocks` (`shinyBlockEntries`).
+pub const TAB_BLOCKS: u32 = 3u32
+
+priv const CFG_BACKDROP_RGBA: u32 = 0x0000_0077u32
+priv const CFG_INVALID_BORDER_RGBA: u32 = 0xD941_41FFu32
+priv const CFG_ROW_ALT_RGBA: u32 = 0xFFFF_FF0Au32
+priv const CFG_ROW_HOVER_RGBA: u32 = 0xFFFF_FF18u32
+priv const CFG_PANEL_MAX_W: f32 = 344.0f32
+priv const CFG_PANEL_MAX_H: f32 = 248.0f32
+priv const CFG_TAB_H: f32 = 18.0f32
+priv const CFG_PAD: f32 = 8.0f32
+priv const CFG_HEADER_H: f32 = 20.0f32
+priv const CFG_FOOTER_H: f32 = 28.0f32
+priv const CFG_ADD_BAR_H: f32 = 22.0f32
+priv const CFG_TOGGLE_ROW_H: f32 = 18.0f32
+priv const CFG_INPUT_ROW_H: f32 = 20.0f32
+priv const CFG_LIST_ROW_H: f32 = 18.0f32
+priv const CFG_INPUT_W: f32 = 72.0f32
+priv const CFG_INPUT_H: f32 = 16.0f32
+priv const CFG_SCROLLBAR_W: f32 = 8.0f32
+priv const CFG_INT_MAX_BYTES: u32 = 8u32
+priv const CFG_ENTRY_MAX_BYTES: u32 = 128u32
+
+/// Session-only state for the in-game config screen (never persisted to disk).
+pub struct ConfigScreenState {
+    /// `true` while the config screen is open.
+    pub open: bool
+    /// `true` while waiting to open `MarrowScreen` after `/visuality`.
+    pub pending_open: bool
+    /// Remaining ticks before discarding a stale `pending_open`.
+    pub pending_ticks: u8
+    /// `true` once the host reflected `MarrowScreen` as open.
+    pub host_seen_open: bool
+    /// Grace ticks while waiting for `Ui.open_local_screen` to reflect in `gui_screen_open`.
+    pub open_grace_ticks: u8
+    /// Active tab (`TAB_GENERAL`, `TAB_HIT`, `TAB_ARMOR`, or `TAB_BLOCKS`).
+    pub active_tab: u32
+    /// Editable draft copy of `Config` (committed only on `Done`).
+    pub draft: Config
+    /// Vertical scroll offset inside the recessed list well.
+    pub scroll_y: f32
+    /// `true` when any text input held focus on the last rendered frame.
+    pub any_input_focused: bool
+    /// `true` when `Escape` was consumed this press to blur a text input.
+    pub escape_consumed: bool
+    /// Raw text buffer for `waterCircles.density`.
+    pub density_text: str
+    /// Raw text buffer for `waterCircles.radius`.
+    pub radius_text: str
+    /// Raw text buffer for adding a new entry on the `Hit` / `Armor` / `Blocks` tabs.
+    pub add_text: str
+}
+
+/// Returns a closed `ConfigScreenState` initialized to default values.
+pub fn ConfigScreenState.new() -> ConfigScreenState {
+    ConfigScreenState {
+        open: false
+        pending_open: false
+        pending_ticks: 0u8
+        host_seen_open: false
+        open_grace_ticks: 0u8
+        active_tab: TAB_GENERAL
+        draft: Config.defaults()
+        scroll_y: 0.0f32
+        any_input_focused: false
+        escape_consumed: false
+        density_text: "10"
+        radius_text: "16"
+        add_text: ""
+    }
+}
+
+/// Replaces `draft` and refreshes text buffers from `cfg`.
+pub fn ConfigScreenState.sync_from_config(mut sc: ConfigScreenState, cfg: Config) {
+    let s: Config = sanitize_config(cfg)
+    sc.density_text = format_i32_cfg(s.water_circles.density)
+    sc.radius_text = format_i32_cfg(s.water_circles.radius)
+    sc.add_text = ""
+    sc.draft = move s
+}
+
+/// Marks the config screen open with a fresh draft copied from `cfg`.
+pub fn ConfigScreenState.begin_open(mut sc: ConfigScreenState, cfg: Config) {
+    sc.open = true
+    sc.pending_open = false
+    sc.pending_ticks = 0u8
+    sc.host_seen_open = false
+    sc.open_grace_ticks = 6u8
+    sc.scroll_y = 0.0f32
+    sc.any_input_focused = false
+    sc.escape_consumed = false
+    sc.sync_from_config(cfg)
+}
+
+/// Clears all session-only config screen state (prevents ghost screens on disconnect/shutdown).
+pub fn ConfigScreenState.reset(mut sc: ConfigScreenState) {
+    sc.open = false
+    sc.pending_open = false
+    sc.pending_ticks = 0u8
+    sc.host_seen_open = false
+    sc.open_grace_ticks = 0u8
+    sc.active_tab = TAB_GENERAL
+    sc.scroll_y = 0.0f32
+    sc.any_input_focused = false
+    sc.escape_consumed = false
+    sc.sync_from_config(Config.defaults())
+}
+
+/// Outcome returned by `render_config_screen` for one frame.
+@derive(Copy, Eq)
+pub enum ConfigScreenAction {
+    /// Keep the screen open with the current draft.
+    None
+    /// Save `draft` to `config/visuality.bcfg`, reload registries, and close.
+    SaveAndClose
+    /// Discard `draft` and close.
+    CancelAndClose
+}
+
+@budget(max_heap_allocs: 0)
+priv fn snap_i(v: f32) -> f32 {
+    std.f32.floor(v)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn point_in_rect(px: f32, py: f32, r: marrow.Rect) -> bool {
+    px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h
+}
+
+priv fn draw_solid_rect(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.surface(
+        r,
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: rgba
+            rgba1: 0u32
+            radius_px: 0u8
+            border_half_px: 0u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: 0u8
+        },
+    )
+}
+
+priv fn draw_border_1px(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.surface(
+        r,
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: rgba
+            rgba1: 0u32
+            radius_px: 0u8
+            border_half_px: 2u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: marrow.SURF_FLAG_BORDER_ONLY
+        },
+    )
+}
+
+priv fn remove_str_at(mut xs: Vec<str>, idx: u64) {
+    if idx >= xs.len() {
+        return
+    }
+    let next: Vec<str> = Vec.with_capacity<str>(xs.len() - 1u64)
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i != idx {
+            next.push(xs[i].clone())
+        }
+        i += 1u64
+    }
+    xs = move next
+}
+
+priv fn render_int_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label_id: str,
+    label: str,
+    placeholder: str,
+    mut text: str,
+    mut value: i32,
+    lo: i32,
+    hi: i32,
+    row_r: marrow.Rect,
+) -> bool needs { marrow.Ui } {
+    let ly: f32 = snap_i(row_r.y + (row_r.h - 9.0f32) * 0.5f32)
+    kit_vanilla.mc_label_sdk(th, label_id, label, row_r.x + 2.0f32, ly)
+
+    let box_w: f32 = if row_r.w > 180.0f32 { CFG_INPUT_W } else { snap_i(row_r.w * 0.36f32) }
+    let box_r: marrow.Rect = marrow.rect(
+        snap_i(row_r.x + row_r.w - box_w),
+        snap_i(row_r.y + (row_r.h - CFG_INPUT_H) * 0.5f32),
+        box_w,
+        CFG_INPUT_H,
+    )
+    let res: marrow.InputResult = marrow.Ui.text_edit(
+        id,
+        text,
+        placeholder,
+        CFG_INT_MAX_BYTES,
+        box_r,
+        marrow.EDIT_FLAG_SELECT_ALL_ON_FOCUS,
+    )
+    if res.changed {
+        text = res.value.clone()
+        if try_parse_i32(text) is .Some(parsed) {
+            value = clamp_i32(parsed, lo, hi)
+        }
+    }
+    let valid: bool = match try_parse_i32(text) {
+        .Some(v) => v >= lo && v <= hi,
+        .None => false,
+    }
+    if !valid {
+        draw_border_1px(box_r, CFG_INVALID_BORDER_RGBA)
+    }
+    res.focused
+}
+
+priv fn tab_content_height(sc: ConfigScreenState) -> f32 {
+    if sc.active_tab == TAB_GENERAL {
+        8.0f32 * CFG_TOGGLE_ROW_H + 2.0f32 * CFG_INPUT_ROW_H + 8.0f32
+    } else {
+        let count: u64 = if sc.active_tab == TAB_HIT {
+            sc.draft.hit_particle_entries.len()
+        } else if sc.active_tab == TAB_ARMOR {
+            sc.draft.shiny_armor_entries.len()
+        } else {
+            sc.draft.shiny_block_entries.len()
+        }
+        let rows: u64 = if count == 0u64 { 1u64 } else { count }
+        rows.to_f32() * CFG_LIST_ROW_H + 8.0f32
+    }
+}
+
+priv fn render_general_tab(
+    th: kit_vanilla.VanillaTheme,
+    mut sc: ConfigScreenState,
+    row_x: f32,
+    row_w: f32,
+    start_y: f32,
+    mx: f32,
+    my: f32,
+    in_list: bool,
+) -> (bool, str, str) needs { marrow.Ui, marrow.Assets } {
+    let y: f32 = start_y
+    let focused: bool = false
+    let tip_t: str = ""
+    let tip_b: str = ""
+
+    let r0: marrow.Rect = marrow.rect(row_x, y, row_w, CFG_TOGGLE_ROW_H)
+    let l0: str = localize_or("config.visuality.option.slime", "Slime Blobs Enabled")
+    sc.draft.slime_enabled = kit_vanilla.mc_toggle_sdk(th, "visuality.cfg.slime", l0, sc.draft.slime_enabled, r0)
+    if in_list && point_in_rect(mx, my, r0) { tip_t = l0; tip_b = "Replace slime landing particles with custom blobs." }
+    y += CFG_TOGGLE_ROW_H
+
+    let r1: marrow.Rect = marrow.rect(row_x, y, row_w, CFG_TOGGLE_ROW_H)
+    let l1: str = localize_or("config.visuality.option.charge", "Charged Creeper Particle Enabled")
+    sc.draft.charge_enabled = kit_vanilla.mc_toggle_sdk(th, "visuality.cfg.charge", l1, sc.draft.charge_enabled, r1)
+    if in_list && point_in_rect(mx, my, r1) { tip_t = l1; tip_b = "Spawn electric sparks around charged creepers." }
+    y += CFG_TOGGLE_ROW_H
+
+    let r2: marrow.Rect = marrow.rect(row_x, y, row_w, CFG_TOGGLE_ROW_H)
+    let l2: str = localize_or("config.visuality.option.soul", "Soul Sand Soul Particle Enabled")
+    sc.draft.soul_enabled = kit_vanilla.mc_toggle_sdk(th, "visuality.cfg.soul", l2, sc.draft.soul_enabled, r2)
+    if in_list && point_in_rect(mx, my, r2) { tip_t = l2; tip_b = "Rise soul wisps from soul sand and soul soil." }
+    y += CFG_TOGGLE_ROW_H
+
+    let r3: marrow.Rect = marrow.rect(row_x, y, row_w, CFG_TOGGLE_ROW_H)
+    let l3: str = localize_or("config.visuality.option.waterCircle", "Water Circles Enabled")
+    sc.draft.water_circles.enabled = kit_vanilla.mc_toggle_sdk(th, "visuality.cfg.water", l3, sc.draft.water_circles.enabled, r3)
+    if in_list && point_in_rect(mx, my, r3) { tip_t = l3; tip_b = "Spawn flat ripples on water surfaces during rain." }
+    y += CFG_TOGGLE_ROW_H
+
+    let r4: marrow.Rect = marrow.rect(row_x, y, row_w, CFG_TOGGLE_ROW_H)
+    let l4: str = localize_or("config.visuality.option.waterCircle.colored", "Water Circles Colored")
+    sc.draft.water_circles.colored = kit_vanilla.mc_toggle_sdk(th, "visuality.cfg.water_colored", l4, sc.draft.water_circles.colored, r4)
+    if in_list && point_in_rect(mx, my, r4) { tip_t = l4; tip_b = "Tint rain ripples using the biome water color." }
+    y += CFG_TOGGLE_ROW_H
+
+    let r5: marrow.Rect = marrow.rect(row_x, y, row_w, CFG_INPUT_ROW_H)
+    let l5: str = localize_or("config.visuality.option.waterCircle.density", "Water Circles Density")
+    let f5: bool = render_int_row(
+        th, "visuality.cfg.water_density", "visuality.cfg.water_density_lbl",
+        l5, "10", mut sc.density_text, mut sc.draft.water_circles.density,
+        MIN_WATER_DENSITY, MAX_WATER_DENSITY, r5,
+    )
+    if f5 { focused = true }
+    if in_list && point_in_rect(mx, my, r5) { tip_t = l5; tip_b = "Ripple samples per tick (0 to 256, default 10)." }
+    y += CFG_INPUT_ROW_H
+
+    let r6: marrow.Rect = marrow.rect(row_x, y, row_w, CFG_INPUT_ROW_H)
+    let l6: str = localize_or("config.visuality.option.waterCircle.radius", "Water Circles Radius")
+    let f6: bool = render_int_row(
+        th, "visuality.cfg.water_radius", "visuality.cfg.water_radius_lbl",
+        l6, "16", mut sc.radius_text, mut sc.draft.water_circles.radius,
+        MIN_WATER_RADIUS, MAX_WATER_RADIUS, r6,
+    )
+    if f6 { focused = true }
+    if in_list && point_in_rect(mx, my, r6) { tip_t = l6; tip_b = "Sampling span in blocks (0 to 64, default 16)." }
+    y += CFG_INPUT_ROW_H
+
+    let r7: marrow.Rect = marrow.rect(row_x, y, row_w, CFG_TOGGLE_ROW_H)
+    let l7: str = localize_or("config.visuality.option.hitParticles", "Entity Hit Particles Enabled")
+    sc.draft.hit_particles_enabled = kit_vanilla.mc_toggle_sdk(th, "visuality.cfg.hit", l7, sc.draft.hit_particles_enabled, r7)
+    if in_list && point_in_rect(mx, my, r7) { tip_t = l7; tip_b = "Burst bones, feathers, or emeralds on entity hits." }
+    y += CFG_TOGGLE_ROW_H
+
+    let r8: marrow.Rect = marrow.rect(row_x, y, row_w, CFG_TOGGLE_ROW_H)
+    let l8: str = localize_or("config.visuality.option.shinyArmor", "Sparkling Armor Enabled")
+    sc.draft.shiny_armor_enabled = kit_vanilla.mc_toggle_sdk(th, "visuality.cfg.armor", l8, sc.draft.shiny_armor_enabled, r8)
+    if in_list && point_in_rect(mx, my, r8) { tip_t = l8; tip_b = "Spawn sparkles on entities wearing shiny armor." }
+    y += CFG_TOGGLE_ROW_H
+
+    let r9: marrow.Rect = marrow.rect(row_x, y, row_w, CFG_TOGGLE_ROW_H)
+    let l9: str = localize_or("config.visuality.option.shinyBlocks", "Sparkling Blocks Enabled")
+    sc.draft.shiny_blocks_enabled = kit_vanilla.mc_toggle_sdk(th, "visuality.cfg.blocks", l9, sc.draft.shiny_blocks_enabled, r9)
+    if in_list && point_in_rect(mx, my, r9) { tip_t = l9; tip_b = "Spawn sparkles on exposed faces of shiny blocks." }
+
+    (focused, tip_t, tip_b)
+}
+
+priv fn render_entry_list_rows(
+    th: kit_vanilla.VanillaTheme,
+    prefix: str,
+    mut entries: Vec<str>,
+    row_x: f32,
+    row_w: f32,
+    start_y: f32,
+    clip_r: marrow.Rect,
+    mx: f32,
+    my: f32,
+    in_list: bool,
+) needs { marrow.Ui } {
+    if entries.len() == 0u64 {
+        kit_vanilla.mc_label_styled_sdk(
+            "visuality.cfg.empty",
+            "(empty)",
+            row_x + 4.0f32,
+            start_y + 4.0f32,
+            1.0f32,
+            th.tokens.text_secondary,
+            true,
+        )
+        return
+    }
+    let remove_idx: u64 = entries.len()
+    let del_w: f32 = 16.0f32
+    let del_h: f32 = 14.0f32
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let ry: f32 = start_y + i.to_f32() * CFG_LIST_ROW_H
+        if ry + CFG_LIST_ROW_H >= clip_r.y && ry <= clip_r.y + clip_r.h {
+            let rr: marrow.Rect = marrow.rect(row_x, ry, row_w, CFG_LIST_ROW_H)
+            let hovered: bool = in_list && point_in_rect(mx, my, rr)
+            if hovered {
+                draw_solid_rect(rr, CFG_ROW_HOVER_RGBA)
+            } else if (i % 2u64) == 1u64 {
+                draw_solid_rect(rr, CFG_ROW_ALT_RGBA)
+            }
+            let lbl_id: str = "${prefix}.lbl.${i}"
+            let del_id: str = "${prefix}.del.${i}"
+            let ly: f32 = snap_i(ry + (CFG_LIST_ROW_H - 9.0f32) * 0.5f32)
+            let text_clip: marrow.Rect = marrow.rect(row_x + 2.0f32, ry, row_w - del_w - 6.0f32, CFG_LIST_ROW_H)
+            marrow.Ui.push_clip(text_clip)
+            kit_vanilla.mc_label_sdk(th, lbl_id, entries[i], row_x + 3.0f32, ly)
+            marrow.Ui.pop_clip()
+            let del_r: marrow.Rect = marrow.rect(
+                snap_i(row_x + row_w - del_w - 1.0f32),
+                snap_i(ry + (CFG_LIST_ROW_H - del_h) * 0.5f32),
+                del_w,
+                del_h,
+            )
+            if kit_vanilla.mc_button_sdk(th, del_id, "x", true, del_r) {
+                remove_idx = i
+            }
+        }
+        i += 1u64
+    }
+    if remove_idx < entries.len() {
+        remove_str_at(mut entries, remove_idx)
+    }
+}
+
+priv fn render_add_bar(
+    th: kit_vanilla.VanillaTheme,
+    mut sc: ConfigScreenState,
+    bar_r: marrow.Rect,
+    is_hit: bool,
+    placeholder: str,
+) -> bool needs { marrow.Ui } {
+    let btn_w: f32 = 44.0f32
+    let gap: f32 = 4.0f32
+    let box_r: marrow.Rect = marrow.rect(bar_r.x, bar_r.y + 1.0f32, bar_r.w - btn_w - gap, 16.0f32)
+    let btn_r: marrow.Rect = marrow.rect(bar_r.x + bar_r.w - btn_w, bar_r.y, btn_w, 18.0f32)
+    let res: marrow.InputResult = marrow.Ui.text_edit(
+        "visuality.cfg.add_input",
+        sc.add_text,
+        placeholder,
+        CFG_ENTRY_MAX_BYTES,
+        box_r,
+        0u8,
+    )
+    if res.changed {
+        sc.add_text = res.value.clone()
+    }
+    let trimmed: str = sc.add_text.trim()
+    let non_empty: bool = trimmed.len() > 0u64
+    let valid: bool = if is_hit { is_valid_hit_entry(trimmed) } else { is_valid_id_or_tag(trimmed) }
+    if non_empty && !valid {
+        draw_border_1px(box_r, CFG_INVALID_BORDER_RGBA)
+    }
+    let cur_len: u64 = if sc.active_tab == TAB_HIT {
+        sc.draft.hit_particle_entries.len()
+    } else if sc.active_tab == TAB_ARMOR {
+        sc.draft.shiny_armor_entries.len()
+    } else {
+        sc.draft.shiny_block_entries.len()
+    }
+    let can_add: bool = valid && cur_len < MAX_LIST_ENTRIES
+    if kit_vanilla.mc_button_sdk(th, "visuality.cfg.add_btn", "Add", can_add, btn_r) {
+        if sc.active_tab == TAB_HIT {
+            sc.draft.hit_particle_entries.push(trimmed)
+        } else if sc.active_tab == TAB_ARMOR {
+            sc.draft.shiny_armor_entries.push(trimmed)
+        } else {
+            sc.draft.shiny_block_entries.push(trimmed)
+        }
+        sc.add_text = ""
+    }
+    res.focused
+}
+
+/// Renders one frame of the native 4-tab Visuality config screen.
+pub fn render_config_screen(mut screen: ConfigScreenState) -> ConfigScreenAction needs { marrow.Ui, marrow.Input, marrow.Assets } {
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    if !std.f32.is_finite(vw) || !std.f32.is_finite(vh) || vw < 120.0f32 || vh < 100.0f32 {
+        return .None
+    }
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    marrow.Ui.push_layer(marrow.UiLayer.Popover)
+
+    let full_r: marrow.Rect = marrow.rect(0.0f32, 0.0f32, vw, vh)
+    draw_solid_rect(full_r, CFG_BACKDROP_RGBA)
+    let _bg: marrow.Interaction = marrow.Ui.sense("visuality.cfg.backdrop", marrow.UiRole.Panel, "", full_r)
+    marrow.Ui.capture_mouse()
+
+    let panel_w: f32 = snap_i(math.clamp_f32(vw - 24.0f32, 240.0f32, CFG_PANEL_MAX_W))
+    let max_avail_h: f32 = vh - CFG_TAB_H - 20.0f32
+    let panel_h: f32 = snap_i(math.clamp_f32(max_avail_h, 130.0f32, CFG_PANEL_MAX_H))
+    let total_h: f32 = panel_h + CFG_TAB_H
+    let panel_x: f32 = snap_i((vw - panel_w) * 0.5f32)
+    let top_y: f32 = snap_i((vh - total_h) * 0.5f32)
+    let panel_y: f32 = top_y + CFG_TAB_H
+    let panel_r: marrow.Rect = marrow.rect(panel_x, panel_y, panel_w, panel_h)
+    let tab_r: marrow.Rect = marrow.rect(panel_x + 6.0f32, top_y, panel_w - 12.0f32, CFG_TAB_H)
+
+    marrow.Ui.r#region(
+        "visuality.cfg.panel_region",
+        marrow.rect(panel_x, top_y, panel_w, total_h),
+        true,
+    )
+
+    let title: str = localize_or("config.visuality.title", "Visuality Config")
+    kit_vanilla.container_panel_sdk(th, "visuality.cfg.panel", title, panel_r)
+
+    let tab_labels: [str; 4] = [
+        localize_or("config.visuality.general", "General"),
+        "Hit",
+        "Armor",
+        "Blocks",
+    ]
+    let next_tab: u32 = kit_vanilla.mc_tabs_sdk(th, "visuality.cfg.tab", tab_labels, screen.active_tab, tab_r)
+    if next_tab != screen.active_tab {
+        screen.active_tab = next_tab
+        screen.scroll_y = 0.0f32
+        screen.add_text = ""
+        screen.any_input_focused = false
+        marrow.Ui.set_scroll_offset("visuality.cfg.scroll", 0.0f32)
+        marrow.Ui.set_focus(0u64)
+    }
+
+    let is_list_tab: bool = screen.active_tab != TAB_GENERAL
+    let add_focused: bool = false
+    let well_top: f32 = panel_y + CFG_HEADER_H
+    let well_h: f32 = panel_h - CFG_HEADER_H - CFG_FOOTER_H
+    if is_list_tab {
+        let bar_r: marrow.Rect = marrow.rect(panel_x + CFG_PAD, well_top, panel_w - CFG_PAD * 2.0f32, CFG_ADD_BAR_H)
+        let ph: str = if screen.active_tab == TAB_HIT {
+            "minecraft:bogged/visuality:bone"
+        } else if screen.active_tab == TAB_ARMOR {
+            "minecraft:netherite_helmet or #ns:tag"
+        } else {
+            "minecraft:diamond_block or #ns:tag"
+        }
+        add_focused = render_add_bar(th, mut screen, bar_r, screen.active_tab == TAB_HIT, ph)
+        well_top += CFG_ADD_BAR_H
+        well_h -= CFG_ADD_BAR_H
+    }
+
+    let well_r: marrow.Rect = marrow.rect(panel_x + CFG_PAD, well_top, panel_w - CFG_PAD * 2.0f32, well_h)
+    let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "visuality.cfg.well", well_r)
+
+    let content_h: f32 = tab_content_height(screen)
+    let needs_scroll: bool = content_h > inner.h
+    let list_w: f32 = if needs_scroll { inner.w - CFG_SCROLLBAR_W - 2.0f32 } else { inner.w }
+    let list_r: marrow.Rect = marrow.rect(inner.x, inner.y, list_w, inner.h)
+
+    if needs_scroll {
+        let wheel_y: f32 = marrow.Ui.scroll_offset("visuality.cfg.scroll", inner, content_h, inner.h, 16.0f32)
+        let track_r: marrow.Rect = marrow.rect(inner.x + inner.w - CFG_SCROLLBAR_W, inner.y, CFG_SCROLLBAR_W, inner.h)
+        let next_y: f32 = kit_vanilla.mc_scrollbar_sdk(th, "visuality.cfg.scrollbar", track_r, inner.h, content_h, wheel_y)
+        if next_y != wheel_y {
+            marrow.Ui.set_scroll_offset("visuality.cfg.scroll", next_y)
+        }
+        screen.scroll_y = next_y
+    } else {
+        screen.scroll_y = 0.0f32
+    }
+
+    let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
+    let in_list: bool = point_in_rect(mx, my, list_r)
+
+    marrow.Ui.push_clip(list_r)
+    let row_x: f32 = snap_i(list_r.x + 4.0f32)
+    let row_w: f32 = snap_i(list_r.w - 8.0f32)
+    let start_y: f32 = snap_i(list_r.y + 4.0f32 - screen.scroll_y)
+
+    let focused: bool = add_focused
+    let tip_title: str = ""
+    let tip_body: str = ""
+    if screen.active_tab == TAB_GENERAL {
+        let (f, tt, tb): (bool, str, str) = render_general_tab(th, mut screen, row_x, row_w, start_y, mx, my, in_list)
+        if f { focused = true }
+        tip_title = tt
+        tip_body = tb
+    } else if screen.active_tab == TAB_HIT {
+        render_entry_list_rows(th, "visuality.cfg.hit", mut screen.draft.hit_particle_entries, row_x, row_w, start_y, list_r, mx, my, in_list)
+    } else if screen.active_tab == TAB_ARMOR {
+        render_entry_list_rows(th, "visuality.cfg.armor", mut screen.draft.shiny_armor_entries, row_x, row_w, start_y, list_r, mx, my, in_list)
+    } else {
+        render_entry_list_rows(th, "visuality.cfg.blocks", mut screen.draft.shiny_block_entries, row_x, row_w, start_y, list_r, mx, my, in_list)
+    }
+    screen.any_input_focused = focused
+    marrow.Ui.pop_clip()
+
+    let btn_y: f32 = snap_i(panel_y + panel_h - 24.0f32)
+    let btn_h: f32 = 18.0f32
+    let reset_w: f32 = 64.0f32
+    let cancel_w: f32 = 64.0f32
+    let done_w: f32 = 72.0f32
+    let gap: f32 = 4.0f32
+
+    let reset_r: marrow.Rect = marrow.rect(panel_x + CFG_PAD, btn_y, reset_w, btn_h)
+    let done_r: marrow.Rect = marrow.rect(panel_x + panel_w - CFG_PAD - done_w, btn_y, done_w, btn_h)
+    let cancel_r: marrow.Rect = marrow.rect(done_r.x - gap - cancel_w, btn_y, cancel_w, btn_h)
+
+    let can_reset: bool = !config_is_default(screen.draft)
+    let reset_lbl: str = localize_or("controls.reset", "Reset")
+    let cancel_lbl: str = localize_or("gui.cancel", "Cancel")
+    let done_lbl: str = localize_or("gui.done", "Done")
+
+    if kit_vanilla.mc_button_sdk(th, "visuality.cfg.reset", reset_lbl, can_reset, reset_r) {
+        screen.sync_from_config(Config.defaults())
+        screen.any_input_focused = false
+        marrow.Ui.set_focus(0u64)
+    }
+    let action: ConfigScreenAction = .None
+    if kit_vanilla.mc_button_sdk(th, "visuality.cfg.cancel", cancel_lbl, true, cancel_r) {
+        action = .CancelAndClose
+    }
+    if kit_vanilla.mc_button_sdk(th, "visuality.cfg.done", done_lbl, true, done_r) {
+        action = .SaveAndClose
+    }
+
+    if tip_title.len() > 0u64 && tip_body.len() > 0u64 && !focused {
+        let lines: [str; 1] = [tip_body]
+        kit_vanilla.mc_tooltip_themed_sdk(th, "visuality.cfg.tooltip", tip_title, lines)
+    }
+
+    marrow.Ui.pop_layer()
+    action
+}

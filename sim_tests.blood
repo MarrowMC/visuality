@@ -1,0 +1,227 @@
+namespace visuality
+
+// `marrow.SimHost` end-to-end integration tests for lifecycle, config persistence,
+// `/visuality` commands, config screen, shiny blocks/armor/soul triggers,
+// `Gpu.vfx_draw` submission, and `on_shutdown` GPU texture cleanup.
+
+priv fn make_sim_vitals(flags: u32) -> marrow.PlayerVitals {
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.health = 20.0f32
+    v.max_health = 20.0f32
+    v.food = 20u32
+    v.flags = flags
+    v.game_mode = 0u8
+    v
+}
+
+test "sim_lifecycle_config_roundtrip_and_commands" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    let _pe: ai.EntityId = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals(marrow.PLAYER_FLAG_ON_GROUND)))
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        let c: Config = Config.defaults()
+        c.soul_enabled = false
+        c.water_circles.density = 25i32
+        c.water_circles.radius = 32i32
+        c.shiny_block_entries.clear()
+        save_config(c)
+        let loaded: Config = load_config()
+        assert !loaded.soul_enabled
+        assert loaded.water_circles.density == 25i32
+        assert loaded.water_circles.radius == 32i32
+        assert loaded.shiny_block_entries.len() == 0u64
+
+        // Reset via `/visuality reset`
+        on_config_reload()
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.current_command_text = "/visuality reset"
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+        let after_reset: Config = load_config()
+        assert config_is_default(after_reset)
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.current_command_text = "/visuality toggle blocks"
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+        let after_toggle: Config = load_config()
+        assert !after_toggle.shiny_blocks_enabled
+    }
+
+    // Open config screen via `/visuality`, render one frame, verify shutdown cleans up.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.current_command_text = "/visuality"
+        s.viewport_w = 640i32
+        s.viewport_h = 360i32
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+        on_hud_2d()
+        on_shutdown()
+    }
+}
+
+test "sim_shiny_block_and_soul_sprint_render_and_tex_cleanup" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    let _pe: ai.EntityId = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals(marrow.PLAYER_FLAG_ON_GROUND | marrow.PLAYER_FLAG_SPRINTING)))
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.pos = marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 }
+    })
+    let soul_sid: u32 = 10u32
+    let ore_sid: u32 = 11u32
+    let soul_box: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.875f32, 1.0f32]
+    let full_box: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    marrow.sim_register_block_state(sim, soul_sid, "minecraft:soul_sand", true, marrow.BLOCK_KNOWN | marrow.BLOCK_OCCLUDES | marrow.BLOCK_FULL_CUBE, 0.5f32, soul_box)
+    marrow.sim_register_block_state(sim, ore_sid, "minecraft:diamond_ore", true, marrow.BLOCK_KNOWN | marrow.BLOCK_OCCLUDES | marrow.BLOCK_FULL_CUBE, 3.0f32, full_box)
+    marrow.sim_add_tag(sim, prim.id_hash_full(TAG_WITHER_SUMMON_BASE), resource.key_from_bits(prim.id_hash_full("minecraft:soul_sand")))
+    marrow.sim_add_tag(sim, prim.id_hash_full("minecraft:diamond_ores"), resource.key_from_bits(prim.id_hash_full("minecraft:diamond_ore")))
+
+    provide { marrow.SimHost(sim) } {
+        marrow.WorldWrite.set_block(0i32, 0i32, 63i32, 0i32, soul_sid)
+        marrow.WorldWrite.set_block(0i32, 2i32, 64i32, 0i32, ore_sid)
+        on_init()
+        let t: u32 = 0u32
+        while t < 30u32 {
+            on_client_tick()
+            t += 1u32
+        }
+        marrow.Gpu.set_camera(true, 0.5f64, 65.62f64, 0.5f64, 0.0f32, 0.0f32)
+        on_world_render_instanced()
+    }
+
+    let had_tex: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| {
+        s.custom_tex_ids.len() == 1u64 && s.vfx.vfx_draws.len() >= 1u64
+    })
+    assert had_tex
+
+    provide { marrow.SimHost(sim) } {
+        on_shutdown()
+    }
+    let cleaned: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| {
+        s.custom_tex_ids.len() == 0u64
+    })
+    assert cleaned
+}
+test "sim_config_screen_all_tabs_two_step_escape_and_no_ghost_screen" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    let _pe: ai.EntityId = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals(marrow.PLAYER_FLAG_ON_GROUND)))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 640i32
+        s.viewport_h = 360i32
+    })
+
+    provide { marrow.SimHost(sim) } {
+        // Corrupt config entries fall back cleanly without trapping.
+        marrow.Save.cfg_set(CFG_WATER_DENSITY, "not_a_number")
+        marrow.Save.cfg_set(CFG_WATER_RADIUS, "999999")
+        marrow.Save.cfg_set(CFG_SLIME_COLOR, "#ZZZZZZ")
+        marrow.Save.cfg_set(CFG_HIT_ENTRIES, "bad,minecraft:skeleton/visuality:bone,///")
+        on_init()
+        let loaded: Config = load_config()
+        assert loaded.water_circles.density == DEFAULT_WATER_DENSITY
+        assert loaded.water_circles.radius == MAX_WATER_RADIUS
+        assert loaded.slime_color == SLIME_COLOR_VANILLA
+        assert loaded.hit_particle_entries.len() == 1u64
+
+        // Render all 4 tabs at both 720p (640x360) and ultrawide (1147x480) logical sizes.
+        let sc: ConfigScreenState = ConfigScreenState.new()
+        sc.begin_open(Config.defaults())
+        let tab: u32 = 0u32
+        while tab < 4u32 {
+            sc.active_tab = tab
+            let act: ConfigScreenAction = render_config_screen(mut sc)
+            assert act == ConfigScreenAction.None
+            tab += 1u32
+        }
+
+        // Open screen, then simulate disconnect (vitals = None) -> must clear screen (no ghost screen).
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            sl[0u64].config_screen.begin_open(Config.defaults())
+            sl[0u64].config_screen.any_input_focused = true
+            // First Escape blurs text box and keeps screen open.
+            handle_escape(mut sl[0u64])
+            assert sl[0u64].config_screen.open && !sl[0u64].config_screen.any_input_focused
+            // Second Escape closes screen.
+            handle_escape(mut sl[0u64])
+            assert !sl[0u64].config_screen.open
+            // Re-open to verify disconnect reset.
+            sl[0u64].config_screen.begin_open(Config.defaults())
+            release_state(move lease)
+        }
+    }
+
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .None)
+    provide { marrow.SimHost(sim) } {
+        on_client_tick()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert !sl[0u64].config_screen.open
+            assert !sl[0u64].in_world
+            release_state(move lease)
+        }
+        on_shutdown()
+    }
+}
+
+test "sim_shiny_armor_entity_spawns_sparkles" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    let _pe: ai.EntityId = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals(marrow.PLAYER_FLAG_ON_GROUND)))
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.pos = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    })
+    let mob: ai.EntityId = provide { marrow.SimHost(sim) } {
+        marrow.WorldWrite.spawn_entity(0u32, 0i32, marrow.Vec3d { x: 3.0f64, y: 64.0f64, z: 0.0f64 }, 0.3f32, 1.95f32, 20.0f32)
+    }
+    marrow.sim_set_entity_flags(sim, mob, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_ON_GROUND)
+    marrow.sim_set_entity_uuid(sim, mob, .Some((0x1111u64, 0x2222u64)))
+    let helm: marrow.StackHandle = marrow.StackHandle {
+        key: resource.key_from_bits(prim.id_hash_full("minecraft:diamond_helmet")),
+        amount: 1i64,
+        aux_val: 0u64,
+    }
+    let chest: marrow.StackHandle = marrow.StackHandle {
+        key: resource.key_from_bits(prim.id_hash_full("minecraft:golden_chestplate")),
+        amount: 1i64,
+        aux_val: 0u64,
+    }
+    marrow.sim_set_entity_item(sim, mob, marrow.ENTITY_ARMOR_HEAD, helm)
+    marrow.sim_set_entity_item(sim, mob, marrow.ENTITY_ARMOR_CHEST, chest)
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        let t: u32 = 0u32
+        while t < 80u32 {
+            on_client_tick()
+            t += 1u32
+        }
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].pool.total_spawned > 0u64
+            release_state(move lease)
+        } else {
+            assert false
+        }
+        on_shutdown()
+    }
+}

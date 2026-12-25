@@ -1,0 +1,76 @@
+namespace visuality
+
+// Deterministic, zero-allocation 48-bit LCG matching `java.util.Random`
+// (and Minecraft's `LegacyRandomSource`) for reproducible particle spawns and tests.
+
+priv const LCG_MULT: u64 = 0x5_DEEC_E66Du64
+priv const LCG_ADD: u64 = 0xBu64
+priv const LCG_MASK: u64 = (1u64 << 48u64) - 1u64
+
+/// Deterministic 48-bit `java.util.Random`-compatible PRNG.
+@derive(Copy, Eq)
+pub struct JavaRandom {
+    /// Scrambled 48-bit internal LCG state.
+    pub seed: u64
+}
+
+/// Constructs a `JavaRandom` from `raw_seed` using `java.util.Random`'s initial scramble.
+@budget(max_heap_allocs: 0)
+pub fn JavaRandom.from_seed(raw_seed: u64) -> JavaRandom {
+    JavaRandom { seed: (raw_seed ^ LCG_MULT) & LCG_MASK }
+}
+
+/// Advances the LCG and returns the top `bits` (`1..=32`) as an unsigned `u32`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn JavaRandom.next_bits(mut r: JavaRandom, bits: u32) -> u32 {
+    let b: u32 = if bits == 0u32 { 1u32 } else if bits > 32u32 { 32u32 } else { bits }
+    let next: u64 = (r.seed * LCG_MULT + LCG_ADD) & LCG_MASK
+    r.seed = next
+    (next >> (48u32 - b).to_u64()).to_u32()
+}
+
+/// Returns a uniformly distributed `i32` in `0..bound` (`0` when `bound <= 0`).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn JavaRandom.next_int(mut r: JavaRandom, bound: i32) -> i32 {
+    if bound <= 0i32 {
+        return 0i32
+    }
+    let bu: u32 = bound.to_u32()
+    let m: u32 = bu - 1u32
+    if (bu & m) == 0u32 {
+        let bits: u64 = r.next_bits(31u32).to_u64()
+        return ((bu.to_u64() * bits) >> 31u64).to_i32()
+    }
+    let tries: u32 = 0u32
+    while tries < 64u32 {
+        let u: u32 = r.next_bits(31u32)
+        let rem: u32 = u % bu
+        if (u - rem) <= (0x7FFF_FFFFu32 - m) {
+            return rem.to_i32()
+        }
+        tries += 1u32
+    }
+    (r.next_bits(31u32) % bu).to_i32()
+}
+
+/// Returns a uniformly distributed `bool`.
+@budget(max_heap_allocs: 0)
+pub fn JavaRandom.next_bool(mut r: JavaRandom) -> bool {
+    r.next_bits(1u32) != 0u32
+}
+
+/// Returns a uniformly distributed `f32` in `[0.0, 1.0)`.
+@budget(max_heap_allocs: 0)
+pub fn JavaRandom.next_float(mut r: JavaRandom) -> f32 {
+    r.next_bits(24u32).to_f32() / 16_777_216.0f32
+}
+
+/// Returns a uniformly distributed `f64` in `[0.0, 1.0)`.
+@budget(max_heap_allocs: 0)
+pub fn JavaRandom.next_double(mut r: JavaRandom) -> f64 {
+    let hi: u64 = r.next_bits(26u32).to_u64()
+    let lo: u64 = r.next_bits(27u32).to_u64()
+    ((hi << 27u64) + lo).to_f64() / 9_007_199_254_740_992.0f64
+}

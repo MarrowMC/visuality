@@ -1,0 +1,18 @@
+namespace visuality
+
+// Unofficial Marrow port of PinkGoosik/visuality (v0.8.0+26.4, MIT) in Blood
+// for standalone vanilla Minecraft 26.4.1.
+//
+// Pure client-side (`side: .Client`) cosmetic ambient and combat particle mod.
+// Not made by, endorsed by, or affiliated with PinkGoosik (Alexey Belyaev).
+
+/// Marrow mod ID and Blood package name.
+pub const MOD_ID: str = "visuality"
+/// Minecraft resource namespace (matches upstream `VisualityMod.MOD_ID`).
+pub const RESOURCE_NS: str = "visuality"
+/// Port package version.
+pub const MOD_VERSION: str = "0.0.1"
+/// Pinned upstream Visuality release tag.
+pub const UPSTREAM_VERSION: str = "0.8.0+26.4"
+/// Pinned upstream Visuality commit SHA on branch `26.4`.
+pub const UPSTREAM_COMMIT: str = "157eac62388ca5d8b6212e347a13ef12b9ac795e"

@@ -1,0 +1,744 @@
+namespace visuality
+
+// All 7 upstream Visuality `0.8.0+26.4` client-side particle trigger rules:
+//   1. `BlockMixin.animateTick` (soul sand/soil + shiny blocks) -> LIVE
+//   2. `EntityMixin.spawnSprintParticle` (soul sand/soil sprint) -> LIVE (local player; other entities await `GAP-VIS-04` `in_liquid`)
+//   3. `LivingEntityMixin.tick` (shiny armor sparkles) -> LIVE (non-local entities; local player 3rd-person awaits `GAP-LZ-06`; baby zombie skip awaits `GAP-VIS-04`)
+//   4. `CreeperEntityMixin.tick` (charged creeper sparks) -> pure rule ready; live hook awaits `GAP-VIS-04` (`ENTITY_FLAG_POWERED`)
+//   5. `LivingEntityMixin.hurtClient` (entity hit particles + chicken variants) -> pure rule ready; live hook awaits `GAP-VIS-02`, `GAP-VIS-03`, `GAP-VIS-04`
+//   6. `SlimeEntityMixin` (`AbstractCubeMob.tick` landing replacement) -> pure rule ready; live hook awaits `GAP-VIS-04`, `GAP-VIS-05`
+//   7. `CirclesOnWaterEvent` (rain ripples on water) -> pure rule ready; live hook awaits `GAP-VIS-01`, `GAP-VIS-04`, `GAP-VIS-06`
+//
+// Zero hacks or fake heuristics are used for blocked live triggers.
+
+/// Per-entity hit-particle cooldown in ticks (upstream `LivingEntityMixin.ticksDelay = 10`).
+pub const HIT_COOLDOWN_TICKS: u8 = 10u8
+/// Fixed slot count for `HitCooldownTable`.
+pub const HIT_COOLDOWN_SLOTS: u64 = 256u64
+/// Maximum entities queried per client tick for shiny armor and sprint triggers.
+pub const MAX_QUERY_ENTITIES: u64 = 256u64
+/// Maximum external (non-`visuality:*`) particle spawns recorded per hit event.
+pub const MAX_EXTERNAL_HIT_SPAWNS: u64 = 32u64
+
+/// One slot in the fixed-size per-entity `ticksDelay` tracker.
+@derive(Copy, Eq)
+pub struct HitCooldownSlot {
+    /// Entity ID key (`0` when empty).
+    pub entity_key: u64
+    /// Remaining cooldown ticks (`0` = ready).
+    pub ticks_left: u8
+}
+
+/// Zero-allocation fixed-size table tracking `LivingEntityMixin.ticksDelay` per entity.
+pub struct HitCooldownTable {
+    /// Pre-allocated `HIT_COOLDOWN_SLOTS` entries.
+    pub slots: Vec<HitCooldownSlot>
+}
+
+/// Allocates an empty `HitCooldownTable`.
+pub fn HitCooldownTable.new() -> HitCooldownTable {
+    HitCooldownTable {
+        slots: Vec.filled<HitCooldownSlot>(HIT_COOLDOWN_SLOTS, HitCooldownSlot { entity_key: 0u64, ticks_left: 0u8 })
+    }
+}
+
+/// Clears all active hit cooldowns.
+@budget(max_heap_allocs: 0)
+pub fn HitCooldownTable.clear(mut t: HitCooldownTable) {
+    let i: u64 = 0u64
+    while i < t.slots.len() {
+        t.slots[i] = HitCooldownSlot { entity_key: 0u64, ticks_left: 0u8 }
+        i += 1u64
+    }
+}
+
+/// Decrements every active cooldown by 1 tick.
+@budget(max_heap_allocs: 0)
+pub fn HitCooldownTable.tick(mut t: HitCooldownTable) {
+    let i: u64 = 0u64
+    while i < t.slots.len() {
+        if t.slots[i].ticks_left > 0u8 {
+            t.slots[i].ticks_left -= 1u8
+            if t.slots[i].ticks_left == 0u8 {
+                t.slots[i].entity_key = 0u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Returns `true` when `entity_key` currently has `ticksDelay == 0`.
+@budget(max_heap_allocs: 0)
+pub fn HitCooldownTable.is_ready(t: HitCooldownTable, entity_key: u64) -> bool {
+    if entity_key == 0u64 {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < t.slots.len() {
+        if t.slots[i].entity_key == entity_key && t.slots[i].ticks_left > 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Sets `entity_key`'s cooldown to `ticks` (evicting the shortest remaining slot if full).
+@budget(max_heap_allocs: 0)
+pub fn HitCooldownTable.set(mut t: HitCooldownTable, entity_key: u64, ticks: u8) {
+    if entity_key == 0u64 || ticks == 0u8 {
+        return
+    }
+    let free_idx: u64 = t.slots.len()
+    let min_idx: u64 = 0u64
+    let min_ticks: u8 = 255u8
+    let i: u64 = 0u64
+    while i < t.slots.len() {
+        let s: HitCooldownSlot = t.slots[i]
+        if s.entity_key == entity_key {
+            t.slots[i].ticks_left = ticks
+            return
+        }
+        if s.ticks_left == 0u8 && free_idx == t.slots.len() {
+            free_idx = i
+        }
+        if s.ticks_left < min_ticks {
+            min_ticks = s.ticks_left
+            min_idx = i
+        }
+        i += 1u64
+    }
+    let dst: u64 = if free_idx < t.slots.len() { free_idx } else { min_idx }
+    t.slots[dst] = HitCooldownSlot { entity_key: entity_key, ticks_left: ticks }
+}
+
+/// One queued spawn for a user-configured non-`visuality:*` `SimpleParticleType`
+/// (forwarded to `Gpu.spawn_client_particle` once `GAP-VIS-02` lands).
+@derive(Copy, Eq)
+pub struct ExternalParticleSpawn {
+    /// `xxh64("ns:path", 0)` of the target `SimpleParticleType`.
+    pub particle_hash: u64
+    /// World X.
+    pub x: f64
+    /// World Y.
+    pub y: f64
+    /// World Z.
+    pub z: f64
+}
+
+/// Returns a zeroed `ExternalParticleSpawn`.
+@budget(max_heap_allocs: 0)
+pub fn ExternalParticleSpawn.empty() -> ExternalParticleSpawn {
+    ExternalParticleSpawn { particle_hash: 0u64, x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+}
+
+/// 1. Pure `BlockMixin.animateTick` rule for one sampled block `(bx, by, bz)`.
+/// `neighbor_solid_mask` bits `0..5` correspond to `DOWN, UP, NORTH, SOUTH, WEST, EAST`.
+/// Returns number of particles spawned.
+@budget(max_heap_allocs: 0)
+pub fn sample_animate_tick_block(
+    mut pool: ParticlePool,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    soul_enabled: bool,
+    is_soul_base: bool,
+    above_is_air: bool,
+    shiny_enabled: bool,
+    is_shiny: bool,
+    neighbor_solid_mask: u8,
+    cam_pos: marrow.Vec3d,
+    status: ParticleStatus,
+    mut rng: JavaRandom,
+) -> u32 {
+    let spawned: u32 = 0u32
+    let params: SpawnParams = SpawnParams.defaults()
+    let fx: f64 = bx.to_f64()
+    let fy: f64 = by.to_f64()
+    let fz: f64 = bz.to_f64()
+
+    if soul_enabled && is_soul_base && above_is_air {
+        if rng.next_float() > 0.995f32 {
+            let x: f64 = fx + rng.next_double()
+            let y: f64 = fy + 1.1f64
+            let z: f64 = fz + rng.next_double()
+            if pool.spawn(.Soul, x, y, z, cam_pos, status, params, mut rng) {
+                spawned += 1u32
+            }
+        }
+    }
+
+    if shiny_enabled && is_shiny {
+        // Direction order: 0=DOWN(0,-1,0), 1=UP(0,1,0), 2=NORTH(0,0,-1), 3=SOUTH(0,0,1), 4=WEST(-1,0,0), 5=EAST(1,0,0).
+        let d: u32 = 0u32
+        while d < 6u32 {
+            let bit: u8 = (1u8 << d.to_u8())
+            if (neighbor_solid_mask & bit) == 0u8 && rng.next_float() > 0.8f32 {
+                let ox: f64 = if d == 4u32 {
+                    0.5f64 - 0.5625f64
+                } else if d == 5u32 {
+                    0.5f64 + 0.5625f64
+                } else {
+                    rng.next_float().to_f64()
+                }
+                let oy: f64 = if d == 0u32 {
+                    0.5f64 - 0.5625f64
+                } else if d == 1u32 {
+                    0.5f64 + 0.5625f64
+                } else {
+                    rng.next_float().to_f64()
+                }
+                let oz: f64 = if d == 2u32 {
+                    0.5f64 - 0.5625f64
+                } else if d == 3u32 {
+                    0.5f64 + 0.5625f64
+                } else {
+                    rng.next_float().to_f64()
+                }
+                if pool.spawn(.Sparkle, fx + ox, fy + oy, fz + oz, cam_pos, status, params, mut rng) {
+                    spawned += 1u32
+                }
+            }
+            d += 1u32
+        }
+    }
+    spawned
+}
+
+/// 2. Pure `EntityMixin.spawnSprintParticle` rule (soul sand/soil sprinting).
+@budget(max_heap_allocs: 0)
+pub fn try_spawn_sprint_soul(
+    mut pool: ParticlePool,
+    soul_enabled: bool,
+    can_sprint_particle: bool,
+    below_is_soul_base: bool,
+    pos: marrow.Vec3d,
+    cam_pos: marrow.Vec3d,
+    status: ParticleStatus,
+    mut rng: JavaRandom,
+) -> bool {
+    if !soul_enabled || !can_sprint_particle || !below_is_soul_base {
+        return false
+    }
+    if rng.next_int(5i32) != 0i32 {
+        return false
+    }
+    pool.spawn(.Soul, pos.x, pos.y + 0.1f64, pos.z, cam_pos, status, SpawnParams.defaults(), mut rng)
+}
+
+/// 3. Pure `LivingEntityMixin.tick` / `spawnSparkles` rule for shiny armor.
+/// `shiny_mask` bits: `0=FEET (0.25)`, `1=LEGS (0.65)`, `2=CHEST (1.1)`, `3=HEAD (1.65 sneaking / 1.85 standing)`.
+@budget(max_heap_allocs: 0)
+pub fn try_spawn_shiny_armor(
+    mut pool: ParticlePool,
+    shiny_armor_enabled: bool,
+    is_alive: bool,
+    is_local_player: bool,
+    is_first_person: bool,
+    is_baby_zombie: bool,
+    is_sneaking: bool,
+    shiny_mask: u8,
+    pos: marrow.Vec3d,
+    cam_pos: marrow.Vec3d,
+    status: ParticleStatus,
+    mut rng: JavaRandom,
+) -> bool {
+    if !shiny_armor_enabled || !is_alive || is_baby_zombie {
+        return false
+    }
+    if is_local_player && is_first_person {
+        return false
+    }
+    if (shiny_mask & 0x0Fu8) == 0u8 {
+        return false
+    }
+    let heights: [f32; 4] = [0.0f32; 4]
+    let n: u64 = 0u64
+    if (shiny_mask & 1u8) != 0u8 { heights[n] = 0.25f32; n += 1u64 }
+    if (shiny_mask & 2u8) != 0u8 { heights[n] = 0.65f32; n += 1u64 }
+    if (shiny_mask & 4u8) != 0u8 { heights[n] = 1.1f32; n += 1u64 }
+    if (shiny_mask & 8u8) != 0u8 {
+        heights[n] = if is_sneaking { 1.65f32 } else { 1.85f32 }
+        n += 1u64
+    }
+    let pick: i32 = rng.next_int(n.to_i32())
+    let h: f64 = heights[pick.to_u64()].to_f64()
+    let bound: i32 = 20i32 - (n.to_i32() * 2i32)
+    if rng.next_int(bound) != 0i32 {
+        return false
+    }
+    let rx: f64 = rng.next_float().to_f64() - 0.5f64
+    let ry: f64 = (rng.next_float() * 2.0f32 - 1.0f32).to_f64() / 5.0f64
+    let rz: f64 = rng.next_float().to_f64() - 0.5f64
+    pool.spawn(.Sparkle, pos.x + rx, pos.y + ry + h, pos.z + rz, cam_pos, status, SpawnParams.defaults(), mut rng)
+}
+
+/// 4. Pure `CreeperEntityMixin.tick` rule for charged creepers.
+@budget(max_heap_allocs: 0)
+pub fn try_spawn_creeper_charge(
+    mut pool: ParticlePool,
+    charge_enabled: bool,
+    is_alive: bool,
+    is_powered: bool,
+    pos: marrow.Vec3d,
+    cam_pos: marrow.Vec3d,
+    status: ParticleStatus,
+    mut rng: JavaRandom,
+) -> bool {
+    if !charge_enabled || !is_alive || !is_powered {
+        return false
+    }
+    if rng.next_int(20i32) != 0i32 {
+        return false
+    }
+    let ox: f64 = (rng.next_float() * 2.0f32 - 1.0f32).to_f64()
+    let oy: f64 = rng.next_float().to_f64()
+    let oz: f64 = (rng.next_float() * 2.0f32 - 1.0f32).to_f64()
+    pool.spawn(.Charge, pos.x + ox, pos.y + oy + 1.0f64, pos.z + oz, cam_pos, status, SpawnParams.defaults(), mut rng)
+}
+
+/// Input snapshot for `spawn_hit_particles_for_event` (`LivingEntityMixin.hurtClient`).
+@derive(Copy)
+pub struct HitEventInput {
+    /// Target entity unique key (for `HitCooldownTable`).
+    pub target_key: u64
+    /// Target `EntityType` `xxh64("ns:path", 0)`.
+    pub target_type_hash: u64
+    /// `true` when the target is alive.
+    pub target_alive: bool
+    /// `true` when `DamageSource.getEntity() instanceof LivingEntity`.
+    pub attacker_is_living: bool
+    /// Target feet-center position.
+    pub pos: marrow.Vec3d
+    /// Target bounding-box height (`getBbHeight()`).
+    pub bb_height: f32
+    /// `true` when the attacker's main-hand stack had an `Attributes.ATTACK_DAMAGE` modifier.
+    pub has_attack_damage: bool
+    /// Last `Attributes.ATTACK_DAMAGE` modifier amount on the attacker's main-hand stack.
+    pub attack_damage: f32
+    /// Chicken variant when target is `minecraft:chicken`.
+    pub chicken_variant: ChickenVariantKind
+}
+
+/// 5. Pure `LivingEntityMixin.hurtClient` rule.
+/// Returns `(builtin_spawned, external_count)` and writes any non-`visuality:*`
+/// spawns into `ext_out[0..external_count]`.
+@budget(max_heap_allocs: 0)
+pub fn spawn_hit_particles_for_event(
+    mut pool: ParticlePool,
+    mut cooldowns: HitCooldownTable,
+    reg: HitParticleRegistry,
+    kh: KnownHashes,
+    hit_enabled: bool,
+    ev: HitEventInput,
+    cam_pos: marrow.Vec3d,
+    status: ParticleStatus,
+    mut ext_out: [ExternalParticleSpawn],
+    mut rng: JavaRandom,
+) -> (u32, u32) {
+    if !hit_enabled || !ev.attacker_is_living || !ev.target_alive {
+        return (0u32, 0u32)
+    }
+    if !cooldowns.is_ready(ev.target_key) {
+        return (0u32, 0u32)
+    }
+    let spawned: u32 = 0u32
+    let ext_n: u32 = 0u32
+    let matched: bool = false
+    let raw_h: f32 = if std.f32.is_finite(ev.bb_height) && ev.bb_height > 0.0f32 { ev.bb_height } else { 1.0f32 }
+    let h: f32 = if raw_h * 100.0f32 < 100.0f32 { 1.0f32 } else { raw_h + 0.5f32 }
+    let h_int: i32 = clamp_i32(std.f32.floor(h).to_i32(), 1i32, 64i32)
+    let h_bound: i32 = h_int * 10i32
+    let params: SpawnParams = SpawnParams.defaults()
+
+    let ei: u64 = 0u64
+    while ei < reg.entries.len() {
+        let entry: HitEntry = reg.entries[ei]
+        if entry.entity_hash == ev.target_type_hash {
+            matched = true
+            let count: i32 = rng.next_int(3i32)
+            if ev.has_attack_damage && std.f32.is_finite(ev.attack_damage) {
+                let scaled: f32 = ev.attack_damage * 0.5f32
+                count = if scaled <= 0.0f32 { 0i32 } else if scaled >= 100.0f32 { 100i32 } else { std.f32.floor(scaled).to_i32() }
+            }
+            let cap: i32 = if count > 10i32 { 10i32 } else if count < 0i32 { 0i32 } else { count }
+            let builtin: Option<ParticleKind> = match entry.builtin {
+                .Some(k) => {
+                    if ev.target_type_hash == kh.ent_chicken && k == ParticleKind.Feather {
+                        match ev.chicken_variant {
+                            .Cold => .Some(.ColdFeather),
+                            .Warm => .Some(.WarmFeather),
+                            .Temperate => .Some(.Feather),
+                        }
+                    } else {
+                        .Some(k)
+                    }
+                },
+                .None => .None,
+            }
+            // Upstream loops `for (int i = 0; i <= Math.min(count, 10); i++)` (1..=11 particles).
+            let i: i32 = 0i32
+            while i <= cap {
+                let rh: f64 = rng.next_int(h_bound).to_f64() / 10.0f64
+                let py: f64 = ev.pos.y + 0.2f64 + rh
+                match builtin {
+                    .Some(pk) => {
+                        if pool.spawn(pk, ev.pos.x, py, ev.pos.z, cam_pos, status, params, mut rng) {
+                            spawned += 1u32
+                        }
+                    },
+                    .None => {
+                        if ext_n.to_u64() < ext_out.len() {
+                            ext_out[ext_n.to_u64()] = ExternalParticleSpawn {
+                                particle_hash: entry.particle_hash
+                                x: ev.pos.x
+                                y: py
+                                z: ev.pos.z
+                            }
+                            ext_n += 1u32
+                        }
+                    },
+                }
+                i += 1i32
+            }
+        }
+        ei += 1u64
+    }
+    if matched {
+        cooldowns.set(ev.target_key, HIT_COOLDOWN_TICKS)
+    }
+    (spawned, ext_n)
+}
+
+/// 6. Pure `SlimeEntityMixin.spawnSlimeParticle` rule.
+/// Returns `true` when the vanilla `minecraft:item_slime` particle should be suppressed.
+@budget(max_heap_allocs: 0)
+pub fn spawn_slime_blob_at(
+    mut pool: ParticlePool,
+    slime_enabled: bool,
+    is_vanilla_slime: bool,
+    slime_size: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    cam_pos: marrow.Vec3d,
+    status: ParticleStatus,
+    mut rng: JavaRandom,
+) -> bool {
+    if !slime_enabled || !is_vanilla_slime {
+        return false
+    }
+    let (kind, size_arg): (ParticleKind, f32) = if slime_size <= 1i32 {
+        (.SmallSlimeBlob, 1.0f32)
+    } else if slime_size == 2i32 {
+        (.MediumSlimeBlob, 1.0f32)
+    } else {
+        (.BigSlimeBlob, 2.0f32)
+    }
+    let params: SpawnParams = SpawnParams {
+        tint_rgb: 0x00FF_FFFFu32
+        size_arg: size_arg
+        override_limiter: false
+        always_show: false
+    }
+    let _ok: bool = pool.spawn(kind, x, y, z, cam_pos, status, params, mut rng)
+    true
+}
+
+/// Environment gate for `CirclesOnWaterEvent.shown(ClientLevel)`.
+@derive(Copy, Eq)
+pub struct WaterCircleEnv {
+    /// `config.waterCircles.enabled`.
+    pub enabled: bool
+    /// `Minecraft.isPaused()`.
+    pub is_paused: bool
+    /// `Options.particles()`.
+    pub particle_status: ParticleStatus
+    /// `client.player != null`.
+    pub has_player: bool
+    /// `player.isUnderWater()`.
+    pub player_under_water: bool
+    /// `Level.OVERWORLD.equals(world.dimension())` (`dim == 0`).
+    pub is_overworld: bool
+    /// `world.isRaining()` (`getRainLevel(1.0f) > 0.2`).
+    pub is_raining: bool
+}
+
+/// 7a. Pure `CirclesOnWaterEvent.shown` predicate.
+@budget(max_heap_allocs: 0)
+pub fn water_circles_shown(env: WaterCircleEnv) -> bool {
+    env.enabled
+        && !env.is_paused
+        && env.particle_status != ParticleStatus.Minimal
+        && env.has_player
+        && !env.player_under_water
+        && env.is_overworld
+        && env.is_raining
+}
+
+/// 7b. Computes the inclusive iteration count (`random.nextInt(density) + density / 2 + 1`)
+/// matching `for (int i = 0; i <= randomDensity; i++)`, or `0` when `density <= 0 || radius <= 0`.
+@budget(max_heap_allocs: 0)
+pub fn water_circle_sample_count(density: i32, radius: i32, mut rng: JavaRandom) -> u32 {
+    if density <= 0i32 || radius <= 0i32 {
+        return 0u32
+    }
+    let d: i32 = clamp_i32(density, 1i32, MAX_WATER_DENSITY)
+    let rd: i32 = rng.next_int(d) + (d / 2i32)
+    (rd + 1i32).to_u32()
+}
+
+/// 7c. Picks one `(x, z)` column around `player_pos` matching upstream `CirclesOnWaterEvent`.
+@budget(max_heap_allocs: 0)
+pub fn water_circle_pick_column(player_x: f64, player_z: f64, radius: i32, mut rng: JavaRandom) -> (i32, i32) {
+    let r: i32 = clamp_i32(radius, 1i32, MAX_WATER_RADIUS)
+    let ox: i32 = rng.next_int(r) - (r / 2i32)
+    let oz: i32 = rng.next_int(r) - (r / 2i32)
+    // Upstream uses `(int) player.getX()` (truncation toward zero).
+    let px: i32 = trunc_i32(player_x)
+    let pz: i32 = trunc_i32(player_z)
+    (px + ox, pz + oz)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trunc_i32(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        return 0i32
+    }
+    if v <= -30_000_000.0f64 {
+        -30_000_000i32
+    } else if v >= 30_000_000.0f64 {
+        30_000_000i32
+    } else if v >= 0.0f64 {
+        std.f64.floor(v).to_i32()
+    } else {
+        -std.f64.floor(-v).to_i32()
+    }
+}
+
+/// 7d. Pure `CirclesOnWaterEvent` single-column spawn check.
+@budget(max_heap_allocs: 0)
+pub fn try_spawn_water_circle_sample(
+    mut pool: ParticlePool,
+    top_x: i32,
+    top_y: i32,
+    top_z: i32,
+    precip_is_rain: bool,
+    warm_enough_to_rain: bool,
+    below_is_full_water: bool,
+    top_is_air: bool,
+    colored: bool,
+    water_rgb: u32,
+    cam_pos: marrow.Vec3d,
+    status: ParticleStatus,
+    mut rng: JavaRandom,
+) -> bool {
+    if !precip_is_rain || !warm_enough_to_rain || !below_is_full_water || !top_is_air {
+        return false
+    }
+    let tint: u32 = if colored { water_rgb & 0x00FF_FFFFu32 } else { 0x00FF_FFFFu32 }
+    let params: SpawnParams = SpawnParams {
+        tint_rgb: tint
+        size_arg: 1.0f32
+        override_limiter: false
+        always_show: false
+    }
+    let x: f64 = top_x.to_f64() + rng.next_double()
+    let y: f64 = top_y.to_f64() + 0.05f64
+    let z: f64 = top_z.to_f64() + rng.next_double()
+    pool.spawn(.WaterCircle, x, y, z, cam_pos, status, params, mut rng)
+}
+
+// ---------------------------------------------------------------------------
+// Live `WorldRead` drivers for triggers supported cleanly on `snap-259ac118`
+// ---------------------------------------------------------------------------
+
+priv fn do_animate_tick_one(
+    mut pool: ParticlePool,
+    mut cache: BlockStateCache,
+    kh: KnownHashes,
+    shiny_blocks: IdTagRegistry,
+    dim: i32,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    radius: i32,
+    soul_enabled: bool,
+    shiny_enabled: bool,
+    cam_pos: marrow.Vec3d,
+    status: ParticleStatus,
+    mut rng: JavaRandom,
+) needs { marrow.WorldRead, marrow.Data } {
+    // Matches vanilla `ClientLevel.doAnimateTick`: `x + rand(r) - rand(r)` (triangular distribution).
+    let bx: i32 = cx + rng.next_int(radius) - rng.next_int(radius)
+    let by: i32 = cy + rng.next_int(radius) - rng.next_int(radius)
+    let bz: i32 = cz + rng.next_int(radius) - rng.next_int(radius)
+    let sid: u32 = marrow.WorldRead.get_block(dim, bx, by, bz)
+    if sid == 0u32 || sid == marrow.BLOCK_UNLOADED {
+        return
+    }
+    let cls: BlockCacheEntry = classify_block_state(mut cache, kh, shiny_blocks, sid)
+    let is_soul: bool = (cls.flags & BCLS_SOUL_BASE) != 0u8
+    let is_shiny: bool = (cls.flags & BCLS_SHINY) != 0u8
+    if (!soul_enabled || !is_soul) && (!shiny_enabled || !is_shiny) {
+        return
+    }
+    let above_air: bool = false
+    if soul_enabled && is_soul {
+        let up_s: u32 = marrow.WorldRead.get_block(dim, bx, by + 1i32, bz)
+        let up_c: BlockCacheEntry = classify_block_state(mut cache, kh, shiny_blocks, up_s)
+        above_air = (up_c.flags & BCLS_AIR) != 0u8
+    }
+    let solid_mask: u8 = 0u8
+    if shiny_enabled && is_shiny {
+        let dxs: [i32; 6] = [0i32, 0i32, 0i32, 0i32, -1i32, 1i32]
+        let dys: [i32; 6] = [-1i32, 1i32, 0i32, 0i32, 0i32, 0i32]
+        let dzs: [i32; 6] = [0i32, 0i32, -1i32, 1i32, 0i32, 0i32]
+        let d: u64 = 0u64
+        while d < 6u64 {
+            let ns: u32 = marrow.WorldRead.get_block(dim, bx + dxs[d], by + dys[d], bz + dzs[d])
+            if ns != 0u32 {
+                let nc: BlockCacheEntry = classify_block_state(mut cache, kh, shiny_blocks, ns)
+                if (nc.flags & BCLS_SOLID_RENDER) != 0u8 {
+                    solid_mask = solid_mask | (1u8 << d.to_u8())
+                }
+            }
+            d += 1u64
+        }
+    }
+    let _n: u32 = sample_animate_tick_block(
+        mut pool, bx, by, bz,
+        soul_enabled, is_soul, above_air,
+        shiny_enabled, is_shiny, solid_mask,
+        cam_pos, status, mut rng,
+    )
+}
+
+/// Runs vanilla `ClientLevel.animateTick`'s exact `667` samples at radius `16` and `667` at radius `32`
+/// around the local player's block position (for `soul` and `shinyBlocks`).
+pub fn run_animate_tick_live(
+    mut pool: ParticlePool,
+    mut cache: BlockStateCache,
+    kh: KnownHashes,
+    shiny_blocks: IdTagRegistry,
+    dim: i32,
+    player_pos: marrow.Vec3d,
+    soul_enabled: bool,
+    shiny_enabled: bool,
+    cam_pos: marrow.Vec3d,
+    status: ParticleStatus,
+    mut rng: JavaRandom,
+) needs { marrow.WorldRead, marrow.Data } {
+    if (!soul_enabled && !shiny_enabled) || status == ParticleStatus.Minimal {
+        return
+    }
+    let cx: i32 = floor_i32(player_pos.x)
+    let cy: i32 = floor_i32(player_pos.y)
+    let cz: i32 = floor_i32(player_pos.z)
+    let i: u32 = 0u32
+    while i < ANIMATE_TICK_SAMPLES {
+        do_animate_tick_one(mut pool, mut cache, kh, shiny_blocks, dim, cx, cy, cz, 16i32, soul_enabled, shiny_enabled, cam_pos, status, mut rng)
+        do_animate_tick_one(mut pool, mut cache, kh, shiny_blocks, dim, cx, cy, cz, 32i32, soul_enabled, shiny_enabled, cam_pos, status, mut rng)
+        i += 1u32
+    }
+}
+
+priv fn read_entity_shiny_mask(reg: IdTagRegistry, eid: ai.EntityId) -> u8 needs { marrow.WorldRead, marrow.Data } {
+    let mask: u8 = 0u8
+    if is_shiny_armor_stack(reg, marrow.WorldRead.entity_item(eid, marrow.ENTITY_ARMOR_FEET)) {
+        mask = mask | 1u8
+    }
+    if is_shiny_armor_stack(reg, marrow.WorldRead.entity_item(eid, marrow.ENTITY_ARMOR_LEGS)) {
+        mask = mask | 2u8
+    }
+    if is_shiny_armor_stack(reg, marrow.WorldRead.entity_item(eid, marrow.ENTITY_ARMOR_CHEST)) {
+        mask = mask | 4u8
+    }
+    if is_shiny_armor_stack(reg, marrow.WorldRead.entity_item(eid, marrow.ENTITY_ARMOR_HEAD)) {
+        mask = mask | 8u8
+    }
+    mask
+}
+
+/// Runs live `shinyArmor` (for entities within 32 blocks of `cam_pos`) and local-player
+/// `spawnSprintParticle` soul particles on `#minecraft:wither_summon_base_blocks`.
+pub fn run_entity_triggers_live(
+    mut pool: ParticlePool,
+    mut cache: BlockStateCache,
+    mut entity_buf: [ai.EntityId],
+    kh: KnownHashes,
+    regs: CompiledRegistries,
+    dim: i32,
+    player_pos: marrow.Vec3d,
+    vitals: marrow.PlayerVitals,
+    is_first_person: bool,
+    shiny_armor_enabled: bool,
+    soul_enabled: bool,
+    cam_pos: marrow.Vec3d,
+    status: ParticleStatus,
+    mut rng: JavaRandom,
+) needs { marrow.WorldRead, marrow.Data } {
+    if status == ParticleStatus.Minimal {
+        return
+    }
+
+    // Local-player `Entity.canSpawnSprintParticle()` + `EntityMixin.spawnSprintParticle`.
+    if soul_enabled {
+        let pf: u32 = vitals.flags
+        let can_sprint: bool = (pf & marrow.PLAYER_FLAG_SPRINTING) != 0u32
+            && (pf & marrow.PLAYER_FLAG_IN_WATER) == 0u32
+            && (pf & marrow.PLAYER_FLAG_IN_LAVA) == 0u32
+            && (pf & marrow.PLAYER_FLAG_SNEAKING) == 0u32
+            && (pf & marrow.PLAYER_FLAG_DEAD) == 0u32
+            && vitals.game_mode != marrow.GAME_MODE_SPECTATOR
+        if can_sprint {
+            // Matches `Entity.getOnPosLegacy()` (`y - 0.2`).
+            let bx: i32 = floor_i32(player_pos.x)
+            let by: i32 = floor_i32(player_pos.y - 0.2f64)
+            let bz: i32 = floor_i32(player_pos.z)
+            let sid: u32 = marrow.WorldRead.get_block(dim, bx, by, bz)
+            let cls: BlockCacheEntry = classify_block_state(mut cache, kh, regs.shiny_blocks, sid)
+            let _ok: bool = try_spawn_sprint_soul(
+                mut pool, true, true, (cls.flags & BCLS_SOUL_BASE) != 0u8,
+                player_pos, cam_pos, status, mut rng,
+            )
+        }
+    }
+
+    if !shiny_armor_enabled {
+        return
+    }
+
+    let local_uuid: Option<(u64, u64)> = marrow.WorldRead.player_uuid(marrow.LOCAL_PLAYER_ID)
+    let min_p: marrow.Vec3d = marrow.Vec3d { x: cam_pos.x - 32.0f64, y: cam_pos.y - 32.0f64, z: cam_pos.z - 32.0f64 }
+    let max_p: marrow.Vec3d = marrow.Vec3d { x: cam_pos.x + 32.0f64, y: cam_pos.y + 32.0f64, z: cam_pos.z + 32.0f64 }
+    let n: u32 = marrow.WorldRead.entity_query_box(dim, min_p, max_p, mut entity_buf)
+    let count: u64 = if n.to_u64() > entity_buf.len() { entity_buf.len() } else { n.to_u64() }
+
+    let i: u64 = 0u64
+    while i < count {
+        let eid: ai.EntityId = entity_buf[i]
+        if marrow.WorldRead.entity_get(eid) is .Some(info) {
+            let is_living: bool = (info.flags & marrow.ENTITY_FLAG_LIVING) != 0u32
+            let is_alive: bool = (info.flags & marrow.ENTITY_FLAG_DEAD) == 0u32
+            if is_living && is_alive {
+                let is_local: bool = match (local_uuid, marrow.WorldRead.entity_uuid(eid)) {
+                    (.Some((lh, ll)), .Some((eh, el))) => lh == eh && ll == el,
+                    _ => false,
+                }
+                if !(is_local && is_first_person) {
+                    let mask: u8 = read_entity_shiny_mask(regs.shiny_armor, eid)
+                    if mask != 0u8 {
+                        let sneaking: bool = (info.flags & marrow.ENTITY_FLAG_SNEAKING) != 0u32
+                        // Note: `is_baby_zombie` awaits `ENTITY_FLAG_BABY` (`GAP-VIS-04`).
+                        let _ok: bool = try_spawn_shiny_armor(
+                            mut pool, true, true, is_local, is_first_person,
+                            false, sneaking, mask, info.pos, cam_pos, status, mut rng,
+                        )
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}

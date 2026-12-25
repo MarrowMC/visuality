@@ -1,0 +1,400 @@
+namespace visuality
+
+// Compiled lookup registries matching upstream `HitParticleRegistry`,
+// `ShinyArmorRegistry`, and `ShinyBlockRegistry`, plus fixed-size zero-allocation
+// caches for block-state classification and biome water tint lookups.
+
+/// One compiled `entity/particle` row from `HitParticleRegistry`.
+@derive(Copy, Eq)
+pub struct HitEntry {
+    /// `xxh64("ns:path", 0)` of the target `EntityType`.
+    pub entity_hash: u64
+    /// `xxh64("ns:path", 0)` of the `ParticleType`.
+    pub particle_hash: u64
+    /// Built-in `ParticleKind` when `particle_hash` is one of Visuality's 13 particles;
+    /// `.None` for external vanilla or modded `SimpleParticleType`s (requires `GAP-VIS-02`).
+    pub builtin: Option<ParticleKind>
+}
+
+/// Compiled `HitParticleRegistry` (supports multiple entries for the same entity, matching upstream).
+pub struct HitParticleRegistry {
+    /// Ordered compiled entries (capped at `MAX_LIST_ENTRIES`).
+    pub entries: Vec<HitEntry>
+}
+
+/// Compiled ID + `#tag` matcher shared by `ShinyArmorRegistry` and `ShinyBlockRegistry`.
+pub struct IdTagRegistry {
+    /// Exact `xxh64("ns:path", 0)` hashes.
+    pub ids: Vec<u64>
+    /// Tag `xxh64("ns:path", 0)` hashes (without leading `#`).
+    pub tags: Vec<u64>
+}
+
+/// All three compiled config-driven registries.
+pub struct CompiledRegistries {
+    /// Entity hit-particle mappings.
+    pub hit: HitParticleRegistry
+    /// Shiny armor items and `#item` tags.
+    pub shiny_armor: IdTagRegistry
+    /// Shiny blocks and `#block` tags.
+    pub shiny_blocks: IdTagRegistry
+}
+
+/// Creates an empty `HitParticleRegistry`.
+pub fn HitParticleRegistry.new() -> HitParticleRegistry {
+    HitParticleRegistry { entries: Vec.new<HitEntry>() }
+}
+
+/// Rebuilds `HitParticleRegistry` from raw `entity/particle` config strings.
+pub fn HitParticleRegistry.reload(mut reg: HitParticleRegistry, raw_entries: [str]) {
+    reg.entries.clear()
+    let i: u64 = 0u64
+    while i < raw_entries.len() && reg.entries.len() < MAX_LIST_ENTRIES {
+        if split_hit_entry(raw_entries[i]) is .Some((ent, part)) {
+            let eh: u64 = prim.id_hash_full(ent)
+            let ph: u64 = prim.id_hash_full(part)
+            let bk: Option<ParticleKind> = particle_kind_from_id(part)
+            reg.entries.push(HitEntry { entity_hash: eh, particle_hash: ph, builtin: bk })
+        }
+        i += 1u64
+    }
+}
+
+/// Creates an empty `IdTagRegistry`.
+pub fn IdTagRegistry.new() -> IdTagRegistry {
+    IdTagRegistry { ids: Vec.new<u64>(), tags: Vec.new<u64>() }
+}
+
+/// Rebuilds `IdTagRegistry` from raw `ns:path` / `#ns:path` config strings.
+pub fn IdTagRegistry.reload(mut reg: IdTagRegistry, raw_entries: [str]) {
+    reg.ids.clear()
+    reg.tags.clear()
+    let i: u64 = 0u64
+    while i < raw_entries.len() && (reg.ids.len() + reg.tags.len()) < MAX_LIST_ENTRIES {
+        let t: str = raw_entries[i].trim()
+        if is_valid_id_or_tag(t) {
+            if t.byte(0u64) == '#' {
+                let body: str = t[1u64..t.len()].clone()
+                if normalize_identifier(body, true) is .Some(norm) {
+                    let h: u64 = prim.id_hash_full(norm)
+                    if !contains_u64(reg.tags.view_of(), h) {
+                        reg.tags.push(h)
+                    }
+                }
+            } else if normalize_identifier(t, true) is .Some(norm) {
+                let h: u64 = prim.id_hash_full(norm)
+                if !contains_u64(reg.ids.view_of(), h) {
+                    reg.ids.push(h)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn contains_u64(xs: [u64], needle: u64) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `id_hash` matches an exact ID in `reg` (ignoring tags).
+@budget(max_heap_allocs: 0)
+pub fn IdTagRegistry.has_exact(reg: IdTagRegistry, id_hash: u64) -> bool {
+    id_hash != 0u64 && contains_u64(reg.ids.view_of(), id_hash)
+}
+
+/// Returns `true` when `id_hash` matches either an exact ID or any `#tag` via `marrow.Data.tag_has`.
+pub fn IdTagRegistry.matches_live(reg: IdTagRegistry, id_hash: u64) -> bool needs { marrow.Data } {
+    if id_hash == 0u64 {
+        return false
+    }
+    if contains_u64(reg.ids.view_of(), id_hash) {
+        return true
+    }
+    if reg.tags.len() == 0u64 {
+        return false
+    }
+    let rk: resource.ResourceKey = resource.key_from_bits(id_hash)
+    let i: u64 = 0u64
+    while i < reg.tags.len() {
+        if marrow.Data.tag_has(reg.tags[i], rk) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `stack` is non-empty and matches `ShinyArmorRegistry`.
+pub fn is_shiny_armor_stack(reg: IdTagRegistry, stack: marrow.StackHandle) -> bool needs { marrow.Data } {
+    if stack.amount <= 0i64 || stack.key.bits == 0u64 {
+        return false
+    }
+    if contains_u64(reg.ids.view_of(), stack.key.bits) {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < reg.tags.len() {
+        if marrow.Data.tag_has(reg.tags[i], stack.key) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Creates `CompiledRegistries` populated from `cfg`.
+pub fn CompiledRegistries.from_config(cfg: Config) -> CompiledRegistries {
+    let r: CompiledRegistries = CompiledRegistries {
+        hit: HitParticleRegistry.new()
+        shiny_armor: IdTagRegistry.new()
+        shiny_blocks: IdTagRegistry.new()
+    }
+    r.reload(cfg)
+    r
+}
+
+/// Rebuilds all three registries from `cfg`.
+pub fn CompiledRegistries.reload(mut r: CompiledRegistries, cfg: Config) {
+    r.hit.reload(cfg.hit_particle_entries.view_of())
+    r.shiny_armor.reload(cfg.shiny_armor_entries.view_of())
+    r.shiny_blocks.reload(cfg.shiny_block_entries.view_of())
+}
+
+/// `BlockClass` bit: state is `air`, `cave_air`, or `void_air`.
+pub const BCLS_AIR: u8 = 1u8 << 0u8
+/// `BlockClass` bit: state occludes and is a full 1x1x1 cube (`isSolidRender` approximation until `BLOCK_SOLID_RENDER`).
+pub const BCLS_SOLID_RENDER: u8 = 1u8 << 1u8
+/// `BlockClass` bit: state matches `ShinyBlockRegistry`.
+pub const BCLS_SHINY: u8 = 1u8 << 2u8
+/// `BlockClass` bit: state is in `#minecraft:wither_summon_base_blocks` (soul sand / soul soil).
+pub const BCLS_SOUL_BASE: u8 = 1u8 << 3u8
+/// `BlockClass` bit: state is `minecraft:water` with fluid amount `8` (`level=0` source or `level=8` falling).
+pub const BCLS_WATER_FULL: u8 = 1u8 << 4u8
+/// `BlockClass` bit: state has at least one collision box (`box_count > 0`).
+pub const BCLS_COLLIDES: u8 = 1u8 << 5u8
+/// `BlockClass` bit: state contains any fluid (`BLOCK_FLUID_ANY | WATER | LAVA`).
+pub const BCLS_FLUID: u8 = 1u8 << 6u8
+/// `BlockClass` bit: state is known (successfully resolved).
+pub const BCLS_KNOWN: u8 = 1u8 << 7u8
+
+/// Number of direct-mapped slots in `BlockStateCache` (power of two).
+pub const BLOCK_CACHE_SLOTS: u64 = 2048u64
+priv const BLOCK_CACHE_MASK: u64 = 2047u64
+
+/// One direct-mapped cache slot storing classified properties for a numeric `block_state_id`.
+@derive(Copy, Eq)
+pub struct BlockCacheEntry {
+    /// Cached numeric block-state ID (`marrow.BLOCK_UNLOADED` when empty).
+    pub state_id: u32
+    /// `BCLS_*` bitmask.
+    pub flags: u8
+    /// Highest collision-box Y in `[0.0, 1.5]` (quantized `0..=24` sixteenths; `16` = full block, `14` = soul sand).
+    pub top_y_16: u8
+    /// Cache generation stamp (matches `BlockStateCache.gen` when valid).
+    pub gen: u16
+}
+
+/// Fixed-size, zero-allocation direct-mapped cache for `block_state_id` classification.
+pub struct BlockStateCache {
+    /// Pre-allocated `BLOCK_CACHE_SLOTS` entries (lives on the heap inside `LiveState`).
+    pub slots: Vec<BlockCacheEntry>
+    /// Active generation; incremented on `invalidate()` for `O(1)` clear.
+    pub gen: u16
+}
+
+/// Allocates a fresh `BlockStateCache` (`2048` slots).
+pub fn BlockStateCache.new() -> BlockStateCache {
+    let empty: BlockCacheEntry = BlockCacheEntry {
+        state_id: marrow.BLOCK_UNLOADED
+        flags: 0u8
+        top_y_16: 0u8
+        gen: 0u16
+    }
+    BlockStateCache {
+        slots: Vec.filled<BlockCacheEntry>(BLOCK_CACHE_SLOTS, empty)
+        gen: 1u16
+    }
+}
+
+/// Invalidates all cached entries in `O(1)` (wrapping clears slots to avoid stale hits).
+@budget(max_heap_allocs: 0)
+pub fn BlockStateCache.invalidate(mut c: BlockStateCache) {
+    if c.gen == 0xFFFFu16 {
+        let i: u64 = 0u64
+        while i < c.slots.len() {
+            c.slots[i].gen = 0u16
+            c.slots[i].state_id = marrow.BLOCK_UNLOADED
+            i += 1u64
+        }
+        c.gen = 1u16
+    } else {
+        c.gen += 1u16
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn block_cache_index(state_id: u32) -> u64 {
+    let h: u32 = state_id * 0x9E37_79B1u32
+    ((h ^ (h >> 16u32)).to_u64()) & BLOCK_CACHE_MASK
+}
+
+/// Looks up `state_id` without querying the host; returns `.None` on miss.
+@budget(max_heap_allocs: 0)
+pub fn BlockStateCache.get(c: BlockStateCache, state_id: u32) -> Option<BlockCacheEntry> {
+    if state_id == marrow.BLOCK_UNLOADED {
+        return .None
+    }
+    let idx: u64 = block_cache_index(state_id)
+    let e: BlockCacheEntry = c.slots[idx]
+    if e.gen == c.gen && e.state_id == state_id {
+        .Some(e)
+    } else {
+        .None
+    }
+}
+
+/// Inserts a classified entry into the cache with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn BlockStateCache.put(mut c: BlockStateCache, state_id: u32, flags: u8, top_y_16: u8) {
+    if state_id == marrow.BLOCK_UNLOADED {
+        return
+    }
+    let idx: u64 = block_cache_index(state_id)
+    c.slots[idx] = BlockCacheEntry {
+        state_id: state_id
+        flags: flags
+        top_y_16: top_y_16
+        gen: c.gen
+    }
+}
+
+/// Extracts the base `ns:path` length before `[` in a canonical block-state name byte buffer.
+@budget(max_heap_allocs: 0)
+pub fn block_state_base_len(buf: [u8], n: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < n {
+        if buf[i] == '[' {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Returns `true` when `buf[0..n]` represents `minecraft:water` with `level=0` (source) or `level=8` (falling full).
+@budget(max_heap_allocs: 0)
+pub fn is_water_amount_8_name(name: str) -> bool {
+    name == "minecraft:water"
+        || name == "minecraft:water[level=0]"
+        || name == "minecraft:water[level=8]"
+        || name == "minecraft:water[level=9]"
+        || name == "minecraft:water[level=10]"
+        || name == "minecraft:water[level=11]"
+        || name == "minecraft:water[level=12]"
+        || name == "minecraft:water[level=13]"
+        || name == "minecraft:water[level=14]"
+        || name == "minecraft:water[level=15]"
+}
+
+/// Classifies `state_id` using `BlockStateCache`, resolving misses via `WorldRead` and `Data`.
+pub fn classify_block_state(
+    mut cache: BlockStateCache,
+    kh: KnownHashes,
+    shiny_blocks: IdTagRegistry,
+    state_id: u32,
+) -> BlockCacheEntry needs { marrow.WorldRead, marrow.Data } {
+    if state_id == 0u32 {
+        return BlockCacheEntry { state_id: 0u32, flags: BCLS_AIR | BCLS_KNOWN, top_y_16: 0u8, gen: cache.gen }
+    }
+    if state_id == marrow.BLOCK_UNLOADED {
+        return BlockCacheEntry { state_id: state_id, flags: 0u8, top_y_16: 0u8, gen: 0u16 }
+    }
+    if cache.get(state_id) is .Some(hit) {
+        return hit
+    }
+
+    let flags: u8 = 0u8
+    let top_y_16: u8 = 0u8
+
+    let req: [u32; 1] = [state_id]
+    let out_f: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+    let got_f: u32 = marrow.WorldRead.block_facts(req, mut out_f)
+    if got_f > 0u32 && (out_f[0u64].flags & marrow.BLOCK_KNOWN) != 0u32 {
+        let bf: u32 = out_f[0u64].flags
+        flags = flags | BCLS_KNOWN
+        if (bf & marrow.BLOCK_OCCLUDES) != 0u32 && (bf & marrow.BLOCK_FULL_CUBE) != 0u32 {
+            flags = flags | BCLS_SOLID_RENDER
+        }
+        if (bf & (marrow.BLOCK_FLUID_ANY | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_LAVA)) != 0u32 {
+            flags = flags | BCLS_FLUID
+        }
+        if out_f[0u64].box_count > 0u32 {
+            flags = flags | BCLS_COLLIDES
+            let boxes: [f32; 24] = [0.0f32; 24]
+            let nb: u32 = marrow.WorldRead.block_boxes(out_f[0u64].first_box, mut boxes)
+            let take: u64 = if nb > 4u32 { 4u64 } else { nb.to_u64() }
+            let max_y: f32 = 0.0f32
+            let bi: u64 = 0u64
+            while bi < take {
+                let y1: f32 = boxes[bi * 6u64 + 4u64]
+                if std.f32.is_finite(y1) && y1 > max_y {
+                    max_y = y1
+                }
+                bi += 1u64
+            }
+            let q: f32 = math.clamp_f32(std.f32.floor(max_y * 16.0f32 + 0.5f32), 0.0f32, 24.0f32)
+            top_y_16 = if take > 0u64 { q.to_u8() } else { 16u8 }
+        }
+    }
+
+    let nbuf: [u8; 256] = [0u8; 256]
+    let nlen: i64 = marrow.WorldRead.block_state_name(state_id, mut nbuf)
+    if nlen > 0i64 && nlen <= 256i64 {
+        let nu: u64 = nlen.to_u64()
+        let blen: u64 = block_state_base_len(nbuf, nu)
+        let base_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(nbuf[0u64..blen])?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if base_opt is .Some(base_name) {
+            flags = flags | BCLS_KNOWN
+            let bh: u64 = prim.id_hash_full(base_name)
+            if bh == kh.blk_air || bh == kh.blk_cave_air || bh == kh.blk_void_air {
+                flags = flags | BCLS_AIR
+            } else {
+                if shiny_blocks.matches_live(bh) {
+                    flags = flags | BCLS_SHINY
+                }
+                if marrow.Data.tag_has(kh.tag_wither_summon_base, resource.key_from_bits(bh)) {
+                    flags = flags | BCLS_SOUL_BASE
+                }
+                if bh == kh.blk_water {
+                    let full_opt: Option<str> = try {
+                        .Some(std.text.from_utf8_slice(nbuf[0u64..nu])?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                    if full_opt is .Some(full_name) && is_water_amount_8_name(full_name) {
+                        flags = flags | BCLS_WATER_FULL
+                    }
+                }
+            }
+        }
+    }
+
+    // Only cache once known so early pre-registry-publish probes retry cleanly.
+    if (flags & BCLS_KNOWN) != 0u8 {
+        cache.put(state_id, flags, top_y_16)
+    }
+    BlockCacheEntry { state_id: state_id, flags: flags, top_y_16: top_y_16, gen: cache.gen }
+}

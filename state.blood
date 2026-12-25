@@ -1,0 +1,134 @@
+namespace visuality
+
+// Runtime-anchored mod state using SDK v3 `marrow.StateLease` over an 8-byte
+// `std.Box<LiveState>` wrapper so hook stack frames stay tiny (well under the
+// 128 KiB Windows JVM render-thread budget).
+
+/// Complete mutable runtime state for Visuality (heap-allocated inside `StateAnchor`).
+pub struct LiveState {
+    /// Cached client configuration (loaded from `config/visuality.bcfg`).
+    pub config: Config
+    /// `true` once `config` has been loaded from `marrow.Save`.
+    pub config_loaded: bool
+    /// Precomputed `xxh64` hashes for vanilla IDs and tags.
+    pub known: KnownHashes
+    /// Compiled `HitParticleRegistry`, `ShinyArmorRegistry`, and `ShinyBlockRegistry`.
+    pub regs: CompiledRegistries
+    /// Direct-mapped cache of classified `block_state_id`s.
+    pub block_cache: BlockStateCache
+    /// `true` once vanilla `MTAG` tags have been observed (avoids stale negative cache hits).
+    pub tags_ready: bool
+    /// Hash of `minecraft:soul_sand` used to probe whether `MTAG` is published.
+    pub soul_sand_hash: u64
+    /// Pre-allocated client-side particle pool and VFX staging buffers.
+    pub pool: ParticlePool
+    /// Per-entity `ticksDelay` cooldown tracker for `hitParticles`.
+    pub hit_cooldowns: HitCooldownTable
+    /// Pre-allocated entity-query scratch buffer (`MAX_QUERY_ENTITIES`).
+    pub entity_buf: Vec<ai.EntityId>
+    /// Deterministic PRNG for spawns and particle physics.
+    pub rng: JavaRandom
+    /// Uploaded 128x128 RGBA8 atlas GPU texture handle (`0` until uploaded).
+    pub atlas_tex_id: u32
+    /// `true` if `texture_upload_rgba8` failed so we avoid retrying every frame.
+    pub atlas_upload_failed: bool
+    /// `true` while the local player was present on the previous client tick.
+    pub in_world: bool
+    /// Last active dimension ID (clears particles on dimension change).
+    pub last_dim: i32
+    /// Cached `ui.mc_pause_screen` host flag (note: exact `Minecraft.isPaused()` awaits `GAP-VIS-01`).
+    pub pause_screen_open: bool
+    /// Cached `LightEnv` refreshed on each client tick.
+    pub light_env: LightEnv
+    /// Cached `ParticleStatus` (defaults to `.All` until `CLIENT_OPT_PARTICLES` lands in `GAP-VIS-01`).
+    pub particle_status: ParticleStatus
+    /// Monotonic client tick counter in the current world.
+    pub world_ticks: u64
+    /// Session-only in-game config screen state (never persisted).
+    pub config_screen: ConfigScreenState
+}
+
+/// 8-byte `std.hot` anchor holding a heap-boxed `LiveState`.
+pub struct StateAnchor {
+    /// Heap-allocated `LiveState`.
+    pub inner: std.Box<LiveState>
+}
+
+/// Allocates a fresh `LiveState` with upstream default config and pre-sized pools.
+pub fn LiveState.new() -> LiveState {
+    let cfg: Config = Config.defaults()
+    let regs: CompiledRegistries = CompiledRegistries.from_config(cfg)
+    LiveState {
+        config: move cfg
+        config_loaded: false
+        known: KnownHashes.new()
+        regs: move regs
+        block_cache: BlockStateCache.new()
+        tags_ready: false
+        soul_sand_hash: prim.id_hash_full("minecraft:soul_sand")
+        pool: ParticlePool.new()
+        hit_cooldowns: HitCooldownTable.new()
+        entity_buf: Vec.filled<ai.EntityId>(MAX_QUERY_ENTITIES, ai.ENTITY_NULL)
+        rng: JavaRandom.from_seed(0x5649_5355_414C_4954u64)
+        atlas_tex_id: 0u32
+        atlas_upload_failed: false
+        in_world: false
+        last_dim: 0i32
+        pause_screen_open: false
+        light_env: LightEnv { dim: 0i32, sky_factor: 1.0f32 }
+        particle_status: .All
+        world_ticks: 0u64
+        config_screen: ConfigScreenState.new()
+    }
+}
+
+/// Applies a new `Config`, reloads all three registries, and invalidates `block_cache`.
+pub fn LiveState.apply_config(mut st: LiveState, move cfg: Config) {
+    let clean: Config = sanitize_config(cfg)
+    st.regs.reload(clean)
+    st.config = move clean
+    st.config_loaded = true
+    st.block_cache.invalidate()
+}
+
+/// Clears all transient per-world and session-only UI state while keeping `config` and `atlas_tex_id`.
+pub fn LiveState.reset_session(mut st: LiveState) {
+    st.pool.clear()
+    st.hit_cooldowns.clear()
+    st.block_cache.invalidate()
+    st.tags_ready = false
+    st.in_world = false
+    st.last_dim = 0i32
+    st.world_ticks = 0u64
+    st.config_screen.reset()
+}
+
+/// Creates a new `StateAnchor` boxing a fresh `LiveState`.
+pub fn StateAnchor.new() -> StateAnchor {
+    StateAnchor { inner: std.Box.new<LiveState>(LiveState.new()) }
+}
+
+/// Claims the calling mod's `StateAnchor`, initializing it lazily if missing.
+pub fn claim_state() -> Option<marrow.StateLease<StateAnchor>> needs { marrow.Core } {
+    marrow.state_claim<StateAnchor>(|| StateAnchor.new())
+}
+
+/// Attempts to claim an already-initialized `StateAnchor` without allocating.
+pub fn try_claim_state() -> Option<marrow.StateLease<StateAnchor>> needs { marrow.Core } {
+    match marrow.state_try_claim<StateAnchor>() {
+        .Ready { lease } => .Some(move lease),
+        .Missing => .None,
+        .Busy => .None,
+    }
+}
+
+/// Releases a previously claimed `StateAnchor` lease.
+@budget(max_heap_allocs: 0)
+pub fn release_state(move lease: marrow.StateLease<StateAnchor>) {
+    marrow.state_release<StateAnchor>(move lease)
+}
+
+/// Drops the anchored `StateAnchor` and clears the mod's state slot handle.
+pub fn drop_state() needs { marrow.Core } {
+    marrow.state_drop<StateAnchor>()
+}

@@ -1,0 +1,451 @@
+namespace visuality
+
+// Marrow client lifecycle, tick, 3D VFX render, 2D config-screen, and command hooks.
+
+/// Option identifier accepted by `/visuality toggle <name>`.
+@derive(Copy, Eq)
+pub enum ToggleTarget {
+    /// `slimeEnabled`
+    Slime
+    /// `chargeEnabled`
+    Charge
+    /// `soulEnabled`
+    Soul
+    /// `waterCircles.enabled`
+    WaterCircle
+    /// `waterCircles.colored`
+    WaterColored
+    /// `hitParticlesEnabled`
+    HitParticles
+    /// `shinyArmorEnabled`
+    ShinyArmor
+    /// `shinyBlocksEnabled`
+    ShinyBlocks
+}
+
+/// Parsed client-side `/visuality` command.
+@derive(Copy, Eq)
+pub enum ClientCommand {
+    /// Not a `/visuality` command (pass through to vanilla/server).
+    Ignore
+    /// Open the native config screen (`/visuality` or `/visuality config`).
+    OpenConfig
+    /// Reload `config/visuality.bcfg` (`/visuality reload`).
+    ReloadConfig
+    /// Reset config to upstream defaults and persist (`/visuality reset`).
+    ResetConfig
+    /// Print live particle pool and config summary (`/visuality status`).
+    Status
+    /// Toggle one boolean option and persist (`/visuality toggle <name>`).
+    Toggle(ToggleTarget)
+    /// Unknown `/visuality` subcommand (prints usage locally without sending to server).
+    Help
+}
+
+/// Parses a client command string (with or without a leading `/`).
+pub fn parse_client_command(raw: str) -> ClientCommand {
+    let t: str = raw.trim()
+    let body: str = if t.starts_with("/") {
+        t[1u64..t.len()].trim()
+    } else {
+        t
+    }
+    if body == "visuality" || body == "visuality config" {
+        .OpenConfig
+    } else if body == "visuality reload" {
+        .ReloadConfig
+    } else if body == "visuality reset" {
+        .ResetConfig
+    } else if body == "visuality status" {
+        .Status
+    } else if body == "visuality toggle slime" {
+        .Toggle(.Slime)
+    } else if body == "visuality toggle charge" {
+        .Toggle(.Charge)
+    } else if body == "visuality toggle soul" {
+        .Toggle(.Soul)
+    } else if body == "visuality toggle water" || body == "visuality toggle waterCircle" {
+        .Toggle(.WaterCircle)
+    } else if body == "visuality toggle waterColored" || body == "visuality toggle colored" {
+        .Toggle(.WaterColored)
+    } else if body == "visuality toggle hit" || body == "visuality toggle hitParticles" {
+        .Toggle(.HitParticles)
+    } else if body == "visuality toggle armor" || body == "visuality toggle shinyArmor" {
+        .Toggle(.ShinyArmor)
+    } else if body == "visuality toggle blocks" || body == "visuality toggle shinyBlocks" {
+        .Toggle(.ShinyBlocks)
+    } else if body.starts_with("visuality ") {
+        .Help
+    } else {
+        .Ignore
+    }
+}
+
+priv fn apply_toggle(mut cfg: Config, target: ToggleTarget) -> (str, bool) {
+    match target {
+        .Slime => { cfg.slime_enabled = !cfg.slime_enabled; ("slimeEnabled", cfg.slime_enabled) },
+        .Charge => { cfg.charge_enabled = !cfg.charge_enabled; ("chargeEnabled", cfg.charge_enabled) },
+        .Soul => { cfg.soul_enabled = !cfg.soul_enabled; ("soulEnabled", cfg.soul_enabled) },
+        .WaterCircle => { cfg.water_circles.enabled = !cfg.water_circles.enabled; ("waterCircles.enabled", cfg.water_circles.enabled) },
+        .WaterColored => { cfg.water_circles.colored = !cfg.water_circles.colored; ("waterCircles.colored", cfg.water_circles.colored) },
+        .HitParticles => { cfg.hit_particles_enabled = !cfg.hit_particles_enabled; ("hitParticlesEnabled", cfg.hit_particles_enabled) },
+        .ShinyArmor => { cfg.shiny_armor_enabled = !cfg.shiny_armor_enabled; ("shinyArmorEnabled", cfg.shiny_armor_enabled) },
+        .ShinyBlocks => { cfg.shiny_blocks_enabled = !cfg.shiny_blocks_enabled; ("shinyBlocksEnabled", cfg.shiny_blocks_enabled) },
+    }
+}
+
+priv fn handle_escape(mut st: LiveState) needs { marrow.Ui } {
+    if st.config_screen.any_input_focused {
+        marrow.Ui.set_focus(0u64)
+        st.config_screen.any_input_focused = false
+        st.config_screen.escape_consumed = true
+    } else {
+        st.config_screen.reset()
+        let _closed: bool = marrow.Ui.close_local_screen()
+    }
+}
+
+priv fn ensure_atlas_uploaded(mut st: LiveState) -> u32 needs { marrow.Core, marrow.Gpu } {
+    if st.atlas_tex_id != 0u32 || st.atlas_upload_failed {
+        return st.atlas_tex_id
+    }
+    let rgba: Vec<u8> = build_atlas_rgba8()
+    // `flags = 0` selects nearest-neighbor, clamp-to-edge (`MRHI_HANDLE_SAMPLER_NEAREST`).
+    let tid: u32 = marrow.Gpu.texture_upload_rgba8(ATLAS_SIZE, ATLAS_SIZE, rgba.view_of(), 0u32)
+    if tid == 0u32 {
+        st.atlas_upload_failed = true
+        marrow.Core.log(marrow.LogLevel.Warn, "visuality: failed to upload 128x128 particle sprite atlas")
+    } else {
+        st.atlas_tex_id = tid
+        marrow.Core.log(marrow.LogLevel.Info, "visuality: uploaded 128x128 particle atlas (tex_id=${tid})")
+    }
+    tid
+}
+
+/// One-time initialization hook (`.Init`).
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let cfg: Config = load_config()
+    sl[0u64].apply_config(move cfg)
+    sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
+    let seed: u64 = marrow.Core.rng_seed() ^ 0x5649_5355_414C_4954u64
+    sl[0u64].rng = JavaRandom.from_seed(seed)
+    marrow.Core.log(marrow.LogLevel.Info, "Visuality initialized (unofficial Marrow port of 0.8.0+26.4)")
+}
+
+/// One-time shutdown hook (`.Shutdown`). Releases the GPU atlas texture and drops mod state.
+pub fn on_shutdown() needs { marrow.Core, marrow.Gpu } {
+    if try_claim_state() is .Some(lease) {
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        if sl[0u64].atlas_tex_id != 0u32 {
+            let _ok: bool = marrow.Gpu.tex_destroy(sl[0u64].atlas_tex_id)
+            sl[0u64].atlas_tex_id = 0u32
+        }
+        sl[0u64].reset_session()
+        release_state(move lease)
+    }
+    drop_state()
+}
+
+/// Live configuration reload hook (`.ConfigReload`).
+pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let cfg: Config = load_config()
+    sl[0u64].apply_config(move cfg)
+    sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
+}
+
+/// Fixed-rate 20 Hz client tick hook (`.ClientTick`).
+pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.WorldRead, marrow.Data, marrow.Save } {
+    let .Some(lease) = claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if !sl[0u64].config_loaded {
+        let cfg: Config = load_config()
+        sl[0u64].apply_config(move cfg)
+    }
+    sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
+
+    let .Some(vitals) = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) else {
+        if sl[0u64].in_world || sl[0u64].config_screen.open || sl[0u64].config_screen.pending_open {
+            sl[0u64].reset_session()
+        }
+        return
+    }
+
+    let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+    if !sl[0u64].in_world || sl[0u64].last_dim != dim {
+        sl[0u64].pool.clear()
+        sl[0u64].hit_cooldowns.clear()
+        sl[0u64].block_cache.invalidate()
+        sl[0u64].tags_ready = false
+        sl[0u64].in_world = true
+        sl[0u64].last_dim = dim
+        sl[0u64].world_ticks = 0u64
+    }
+
+    // Handle deferred `/visuality` config-screen open and reconcile external closes.
+    if sl[0u64].config_screen.pending_open {
+        if !marrow.Ui.gui_screen_open() {
+            if marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
+                let copy: Config = clone_config(sl[0u64].config)
+                sl[0u64].config_screen.begin_open(copy)
+            }
+        } else if sl[0u64].config_screen.pending_ticks > 0u8 {
+            sl[0u64].config_screen.pending_ticks -= 1u8
+        } else {
+            sl[0u64].config_screen.pending_open = false
+        }
+    }
+    if sl[0u64].config_screen.open {
+        let host_open: bool = marrow.Ui.gui_screen_open()
+        let sid: u32 = marrow.Ui.gui_screen_id()
+        if host_open && (sid == CONFIG_SCREEN_ID.to_u32() || sid == 0u32) && !sl[0u64].pause_screen_open {
+            sl[0u64].config_screen.host_seen_open = true
+        } else if sl[0u64].config_screen.host_seen_open {
+            sl[0u64].config_screen.reset()
+        } else if sl[0u64].config_screen.open_grace_ticks > 0u8 {
+            sl[0u64].config_screen.open_grace_ticks -= 1u8
+        } else {
+            sl[0u64].config_screen.reset()
+        }
+    }
+
+    // Refresh block-state cache once vanilla MTAG tags appear, and every 200 ticks for `/reload`.
+    let wt: u64 = sl[0u64].world_ticks
+    sl[0u64].world_ticks = wt + 1u64
+    if !sl[0u64].tags_ready && (wt % 10u64) == 0u64 {
+        let has_soul: bool = marrow.Data.tag_has(
+            sl[0u64].known.tag_wither_summon_base,
+            resource.key_from_bits(sl[0u64].soul_sand_hash),
+        )
+        if has_soul {
+            sl[0u64].tags_ready = true
+            sl[0u64].block_cache.invalidate()
+        }
+    } else if wt > 0u64 && (wt % 200u64) == 0u64 {
+        sl[0u64].block_cache.invalidate()
+    }
+
+    // Note: exact `Minecraft.isPaused()` (including multiplayer non-pausing PauseScreen
+    // and F3+Esc/OptionsScreen) and `Options.particles()` await `GAP-VIS-01`.
+    let winfo: Option<marrow.WorldInfo> = marrow.WorldRead.world_info(dim)
+    sl[0u64].light_env = light_env_from_world(dim, winfo)
+
+    let player_pos: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    if !std.f64.is_finite(player_pos.x) || !std.f64.is_finite(player_pos.y) || !std.f64.is_finite(player_pos.z) {
+        return
+    }
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    let cam_pos: marrow.Vec3d = if std.f64.is_finite(cam.x) && std.f64.is_finite(cam.y) && std.f64.is_finite(cam.z)
+        && (cam.x != 0.0f64 || cam.y != 0.0f64 || cam.z != 0.0f64)
+    {
+        marrow.Vec3d { x: cam.x, y: cam.y, z: cam.z }
+    } else {
+        marrow.Vec3d { x: player_pos.x, y: player_pos.y + 1.62f64, z: player_pos.z }
+    }
+    let cam_state: marrow.CameraState = marrow.Gpu.camera_state()
+    let is_first_person: bool = cam_state.camera_type == marrow.CAMERA_TYPE_FIRST_PERSON
+
+    // Live-preview toggles when the config screen is open.
+    let soul_en: bool = if sl[0u64].config_screen.open { sl[0u64].config_screen.draft.soul_enabled } else { sl[0u64].config.soul_enabled }
+    let blocks_en: bool = if sl[0u64].config_screen.open { sl[0u64].config_screen.draft.shiny_blocks_enabled } else { sl[0u64].config.shiny_blocks_enabled }
+    let armor_en: bool = if sl[0u64].config_screen.open { sl[0u64].config_screen.draft.shiny_armor_enabled } else { sl[0u64].config.shiny_armor_enabled }
+    let status: ParticleStatus = sl[0u64].particle_status
+    let kh: KnownHashes = sl[0u64].known
+
+    sl[0u64].pool.begin_tick()
+    sl[0u64].hit_cooldowns.tick()
+
+    tick_particles_and_triggers(
+        mut sl[0u64], dim, player_pos, vitals, is_first_person,
+        soul_en, blocks_en, armor_en, cam_pos, status, kh,
+    )
+}
+
+priv fn tick_particles_and_triggers(
+    mut st: LiveState,
+    dim: i32,
+    player_pos: marrow.Vec3d,
+    vitals: marrow.PlayerVitals,
+    is_first_person: bool,
+    soul_en: bool,
+    blocks_en: bool,
+    armor_en: bool,
+    cam_pos: marrow.Vec3d,
+    status: ParticleStatus,
+    kh: KnownHashes,
+) needs { marrow.WorldRead, marrow.Data } {
+    // Step existing particles before spawning new ones (matches vanilla `ParticleEngine.tick`).
+    let rng: JavaRandom = st.rng
+    st.pool.tick_live(dim, mut st.block_cache, kh, st.regs.shiny_blocks, mut rng)
+
+    // 1. `BlockMixin.animateTick` (soul sand/soil + shiny blocks).
+    run_animate_tick_live(
+        mut st.pool, mut st.block_cache, kh, st.regs.shiny_blocks,
+        dim, player_pos, soul_en, blocks_en, cam_pos, status, mut rng,
+    )
+
+    // 2 & 3. `EntityMixin.spawnSprintParticle` (local player) + `LivingEntityMixin.tick` (shiny armor).
+    run_entity_triggers_live(
+        mut st.pool, mut st.block_cache, mut st.entity_buf,
+        kh, st.regs, dim, player_pos, vitals, is_first_person,
+        armor_en, soul_en, cam_pos, status, mut rng,
+    )
+
+    // 4. `CreeperEntityMixin` (charge): awaiting `GAP-VIS-04` (`ENTITY_FLAG_POWERED`).
+    // 5. `LivingEntityMixin.hurtClient` (hitParticles): awaiting `GAP-VIS-02`, `GAP-VIS-03`, `GAP-VIS-04`.
+    // 6. `SlimeEntityMixin` (slime blobs): awaiting `GAP-VIS-04`, `GAP-VIS-05`.
+    // 7. `CirclesOnWaterEvent` (water circles): awaiting `GAP-VIS-01`, `GAP-VIS-04`, `GAP-VIS-06`.
+
+    st.rng = rng
+}
+
+/// Post-world 3D render hook (`.WorldRenderInstanced`).
+/// Uploads the 128x128 sprite atlas once and submits all active particles in one `Gpu.vfx_draw`.
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu } {
+    let .Some(lease) = try_claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if !sl[0u64].in_world || sl[0u64].pool.count == 0u64 {
+        return
+    }
+    let tid: u32 = ensure_atlas_uploaded(mut sl[0u64])
+    if tid == 0u32 {
+        return
+    }
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    let lenv: LightEnv = sl[0u64].light_env
+    let quads: u64 = sl[0u64].pool.build_vfx_batch(cam, lenv)
+    if quads == 0u64 {
+        return
+    }
+    let v_all: [u8] = sl[0u64].pool.verts.view_of()
+    let i_all: [u32] = sl[0u64].pool.indices.view_of()
+    let _ok: bool = marrow.Gpu.vfx_draw(
+        marrow.GPU_MAT_VFX_ALPHA,
+        tid,
+        v_all[0u64..(quads * VFX_QUAD_BYTES)],
+        i_all[0u64..(quads * 6u64)],
+    )
+}
+
+/// 2D post-GUI UI hook (`.Hud2d`). Renders the native 4-tab config screen when open.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.Save } {
+    let .Some(lease) = try_claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if !sl[0u64].config_screen.open {
+        return
+    }
+    if marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
+        if !sl[0u64].config_screen.escape_consumed {
+            handle_escape(mut sl[0u64])
+            if !sl[0u64].config_screen.open {
+                return
+            }
+        }
+    } else {
+        sl[0u64].config_screen.escape_consumed = false
+    }
+
+    let action: ConfigScreenAction = render_config_screen(mut sl[0u64].config_screen)
+    match action {
+        .None => {},
+        .SaveAndClose => {
+            let saved: Config = sanitize_config(sl[0u64].config_screen.draft)
+            save_config(saved)
+            sl[0u64].apply_config(move saved)
+            sl[0u64].config_screen.reset()
+            let _closed: bool = marrow.Ui.close_local_screen()
+        },
+        .CancelAndClose => {
+            sl[0u64].config_screen.reset()
+            let _closed: bool = marrow.Ui.close_local_screen()
+        },
+    }
+}
+
+/// Client-only `/visuality` command hook (`.ClientCommand`). Never forwarded to the server.
+pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.Save } {
+    let cmd: ClientCommand = parse_client_command(marrow.Core.command_text())
+    if cmd == ClientCommand.Ignore {
+        return
+    }
+    marrow.Core.cancel_event()
+    let .Some(lease) = claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if !sl[0u64].config_loaded {
+        let cfg: Config = load_config()
+        sl[0u64].apply_config(move cfg)
+    }
+    match cmd {
+        .Ignore => {},
+        .OpenConfig => {
+            if marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
+                let copy: Config = clone_config(sl[0u64].config)
+                sl[0u64].config_screen.begin_open(copy)
+            } else {
+                sl[0u64].config_screen.pending_open = true
+                sl[0u64].config_screen.pending_ticks = CONFIG_OPEN_MAX_WAIT_TICKS
+            }
+        },
+        .ReloadConfig => {
+            let cfg: Config = load_config()
+            sl[0u64].apply_config(move cfg)
+            let _m: bool = marrow.Ui.add_client_message("[Visuality] Reloaded config/visuality.bcfg.", marrow.CLIENT_MSG_SYSTEM)
+        },
+        .ResetConfig => {
+            let cfg: Config = Config.defaults()
+            save_config(cfg)
+            sl[0u64].apply_config(move cfg)
+            let _m: bool = marrow.Ui.add_client_message("[Visuality] Reset config to defaults.", marrow.CLIENT_MSG_SYSTEM)
+        },
+        .Status => {
+            let live: u64 = sl[0u64].pool.count
+            let tot: u64 = sl[0u64].pool.total_spawned
+            let drop: u64 = sl[0u64].pool.total_dropped
+            let sb: bool = sl[0u64].config.shiny_blocks_enabled
+            let sa: bool = sl[0u64].config.shiny_armor_enabled
+            let so: bool = sl[0u64].config.soul_enabled
+            let tr: bool = sl[0u64].tags_ready
+            let tid: u32 = sl[0u64].atlas_tex_id
+            let msg: str = "[Visuality] live=${live} spawned=${tot} dropped=${drop} tags=${tr} atlas=${tid} blocks=${sb} armor=${sa} soul=${so}"
+            let _m: bool = marrow.Ui.add_client_message(msg, marrow.CLIENT_MSG_SYSTEM)
+            marrow.Core.log(marrow.LogLevel.Info, msg)
+        },
+        .Toggle(target) => {
+            let next: Config = clone_config(sl[0u64].config)
+            let (name, val): (str, bool) = apply_toggle(mut next, target)
+            save_config(next)
+            sl[0u64].apply_config(move next)
+            let state_str: str = if val { "ON" } else { "OFF" }
+            let msg: str = "[Visuality] ${name}: ${state_str}"
+            let _m: bool = marrow.Ui.add_client_message(msg, marrow.CLIENT_MSG_ACTIONBAR)
+            marrow.Core.log(marrow.LogLevel.Info, msg)
+        },
+        .Help => {
+            let _m: bool = marrow.Ui.add_client_message(
+                "[Visuality] Usage: /visuality [config|reload|reset|status|toggle <slime|charge|soul|water|waterColored|hit|armor|blocks>]",
+                marrow.CLIENT_MSG_SYSTEM,
+            )
+        },
+    }
+}

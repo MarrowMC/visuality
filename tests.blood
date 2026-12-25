@@ -1,0 +1,525 @@
+namespace visuality
+
+// Unit, physics-parity, property/fuzz, MCNT, atlas, and `@budget(max_heap_allocs: 0)` tests.
+
+@budget(max_heap_allocs: 0)
+priv fn read_f32_le(buf: [u8], off: u64) -> f32 {
+    let b0: u32 = buf[off].to_u32()
+    let b1: u32 = buf[off + 1u64].to_u32() << 8u32
+    let b2: u32 = buf[off + 2u64].to_u32() << 16u32
+    let b3: u32 = buf[off + 3u64].to_u32() << 24u32
+    std.f32.from_bits(b0 | b1 | b2 | b3)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn all_kinds() -> [ParticleKind; 13] {
+    [
+        .Sparkle, .Bone, .WitherBone, .Feather, .ColdFeather, .WarmFeather,
+        .SmallSlimeBlob, .MediumSlimeBlob, .BigSlimeBlob,
+        .Charge, .WaterCircle, .Emerald, .Soul,
+    ]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_cycle(
+    mut pool: ParticlePool,
+    mut cds: HitCooldownTable,
+    mut cache: BlockStateCache,
+    reg: HitParticleRegistry,
+    kh: KnownHashes,
+    mut rng: JavaRandom,
+) -> u64 {
+    let cam_pos: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 65.62f64, z: 0.0f64 }
+    let cam: marrow.CameraPose = marrow.CameraPose {
+        x: 0.0f64, y: 65.62f64, z: 0.0f64,
+        yaw: 35.0f32, pitch: 20.0f32, partial_tick: 0.5f32, dim: 0i32, pad: 0u64,
+    }
+    pool.begin_tick()
+    cds.tick()
+    cache.put(42u32, BCLS_KNOWN | BCLS_SHINY, 16u8)
+    let _hit: Option<BlockCacheEntry> = cache.get(42u32)
+
+    let kinds: [ParticleKind; 13] = all_kinds()
+    let i: u64 = 0u64
+    while i < 13u64 {
+        let _ok: bool = pool.spawn(kinds[i], 2.0f64, 65.0f64, 3.0f64 + i.to_f64() * 0.5f64, cam_pos, .All, SpawnParams.defaults(), mut rng)
+        i += 1u64
+    }
+    let _b: u32 = sample_animate_tick_block(mut pool, 1i32, 64i32, 2i32, true, true, true, true, true, 0u8, cam_pos, .All, mut rng)
+    let _s: bool = try_spawn_sprint_soul(mut pool, true, true, true, cam_pos, cam_pos, .All, mut rng)
+    let _a: bool = try_spawn_shiny_armor(mut pool, true, true, false, true, false, false, 0x0Fu8, cam_pos, cam_pos, .All, mut rng)
+    let _c: bool = try_spawn_creeper_charge(mut pool, true, true, true, cam_pos, cam_pos, .All, mut rng)
+    let _sl: bool = spawn_slime_blob_at(mut pool, true, true, 4i32, 1.0f64, 64.0f64, 1.0f64, cam_pos, .All, mut rng)
+    let _wc: bool = try_spawn_water_circle_sample(mut pool, 1i32, 64i32, 1i32, true, true, true, true, true, 0x3F76E4u32, cam_pos, .All, mut rng)
+
+    let ext: [ExternalParticleSpawn; 16] = [ExternalParticleSpawn.empty(); 16]
+    let ev: HitEventInput = HitEventInput {
+        target_key: 99u64,
+        target_type_hash: kh.ent_chicken,
+        target_alive: true,
+        attacker_is_living: true,
+        pos: marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 2.0f64 },
+        bb_height: 0.7f32,
+        has_attack_damage: true,
+        attack_damage: 7.0f32,
+        chicken_variant: .Cold,
+    }
+    let _hp: (u32, u32) = spawn_hit_particles_for_event(mut pool, mut cds, reg, kh, true, ev, cam_pos, .All, mut ext, mut rng)
+
+    pool.tick_pure(64.0f64, true, mut rng)
+    let env: LightEnv = LightEnv { dim: 0i32, sky_factor: 0.9f32 }
+    pool.build_vfx_batch(cam, env)
+}
+
+test "hot_path_particle_pool_triggers_and_vfx_batch_zero_alloc" {
+    let pool: ParticlePool = ParticlePool.new()
+    let cds: HitCooldownTable = HitCooldownTable.new()
+    let cache: BlockStateCache = BlockStateCache.new()
+    let cfg: Config = Config.defaults()
+    let regs: CompiledRegistries = CompiledRegistries.from_config(cfg)
+    let kh: KnownHashes = KnownHashes.new()
+    let rng: JavaRandom = JavaRandom.from_seed(12345u64)
+
+    let t: u32 = 0u32
+    let last_quads: u64 = 0u64
+    while t < 8u32 {
+        last_quads = zero_alloc_hot_cycle(mut pool, mut cds, mut cache, regs.hit, kh, mut rng)
+        t += 1u32
+    }
+    assert last_quads > 0u64
+    assert pool.count <= MAX_PARTICLES
+}
+
+test "atlas_dimensions_uvs_and_exact_texel_count" {
+    let rgba: Vec<u8> = build_atlas_rgba8()
+    assert rgba.len() == 128u64 * 128u64 * 4u64
+    let nz: u32 = 0u32
+    let i: u64 = 0u64
+    while i < rgba.len() {
+        if rgba[i + 3u64] > 0u8 {
+            nz += 1u32
+        }
+        i += 4u64
+    }
+    assert nz == ATLAS_OPAQUE_TEXELS
+
+    // Every sprite except SPR_EMPTY must have at least 1 visible texel and valid UVs in [0, 1].
+    let s: u8 = 0u8
+    while s < 36u8 {
+        let uv: SpriteUv = sprite_uv(s)
+        assert uv.u0 >= 0.0f32 && uv.v0 >= 0.0f32 && uv.u1 <= 1.0f32 && uv.v1 <= 1.0f32
+        assert uv.u1 > uv.u0 && uv.v1 > uv.v0
+        let sz: u64 = sprite_texel_size(s).to_u64()
+        let ox: u64 = (s.to_u64() % 8u64) * 16u64
+        let oy: u64 = (s.to_u64() / 8u64) * 16u64
+        let snz: u32 = 0u32
+        let y: u64 = 0u64
+        while y < sz {
+            let x: u64 = 0u64
+            while x < sz {
+                if rgba[((oy + y) * 128u64 + (ox + x)) * 4u64 + 3u64] > 0u8 {
+                    snz += 1u32
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        if s == SPR_EMPTY {
+            assert snz == 0u32
+        } else {
+            assert snz > 0u32
+        }
+        s += 1u8
+    }
+    assert sprite_texel_size(36u8) == 0u32
+}
+
+test "register_content_emits_all_13_particles_in_mcnt" {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    let raw: Vec<u8> = content.ContentPackBuilder.finish(move b)
+    let kinds: [ParticleKind; 13] = all_kinds()
+    let i: u64 = 0u64
+    while i < 13u64 {
+        let id: str = particle_kind_id(kinds[i])
+        assert particle_kind_from_id(id) == .Some(kinds[i])
+        let h: u64 = content.id_hash(RESOURCE_NS, particle_kind_path(kinds[i]))
+        let .Some(def) = content.find_particle(raw.view_of(), h) else {
+            assert false
+            return
+        }
+        assert def.lifetime_ticks > 0u16
+        assert def.size > 0.0f32
+        if kinds[i] == ParticleKind.Sparkle {
+            assert (def.flags & content.PART_FLAG_FULLBRIGHT) != 0u32
+        } else {
+            assert (def.flags & content.PART_FLAG_FULLBRIGHT) == 0u32
+        }
+        i += 1u64
+    }
+    assert content.particle_at(raw.view_of(), 13u32).is_none()
+    assert particle_kind_from_id("minecraft:heart").is_none()
+}
+
+test "sprite_sequences_match_upstream_particle_jsons" {
+    // charge.json: [charge_0, empty, charge_1, empty, charge_2, empty, charge_3]
+    assert sprite_for_particle(.Charge, 0i32, 6i32, 0u8) == SPR_CHARGE_0
+    assert sprite_for_particle(.Charge, 1i32, 6i32, 0u8) == SPR_EMPTY
+    assert sprite_for_particle(.Charge, 2i32, 6i32, 0u8) == SPR_CHARGE_1
+    assert sprite_for_particle(.Charge, 3i32, 6i32, 0u8) == SPR_EMPTY
+    assert sprite_for_particle(.Charge, 4i32, 6i32, 0u8) == SPR_CHARGE_2
+    assert sprite_for_particle(.Charge, 5i32, 6i32, 0u8) == SPR_EMPTY
+    assert sprite_for_particle(.Charge, 6i32, 6i32, 0u8) == SPR_CHARGE_3
+
+    // small_slime_blob.json only uses _1 and _2
+    assert sprite_for_particle(.SmallSlimeBlob, 0i32, 10i32, 0u8) == SPR_BIG_SLIME_BLOB_1
+    assert sprite_for_particle(.SmallSlimeBlob, 0i32, 10i32, 1u8) == SPR_BIG_SLIME_BLOB_2
+    // medium & big use _0, _1, _2
+    assert sprite_for_particle(.MediumSlimeBlob, 0i32, 10i32, 0u8) == SPR_BIG_SLIME_BLOB_0
+    assert sprite_for_particle(.BigSlimeBlob, 0i32, 10i32, 2u8) == SPR_BIG_SLIME_BLOB_2
+
+    // sparkle 6 frames, water_circle 5 frames, soul 11 frames
+    assert sprite_for_particle(.Sparkle, 0i32, 5i32, 0u8) == SPR_SPARKLE_0
+    assert sprite_for_particle(.Sparkle, 5i32, 5i32, 0u8) == SPR_SPARKLE_5
+    assert sprite_for_particle(.WaterCircle, 4i32, 4i32, 0u8) == SPR_WATER_CIRCLE_4
+    assert sprite_for_particle(.Soul, 0i32, 10i32, 0u8) == SPR_SOUL_0
+    assert sprite_for_particle(.Soul, 10i32, 10i32, 0u8) == SPR_SOUL_10
+}
+
+test "particle_physics_parity_all_subclasses" {
+    let rng: JavaRandom = JavaRandom.from_seed(0xCAFEu64)
+
+    // Sparkle: stationary, lifetime 5..=8, fullbright
+    let sp: ParticleSlot = make_particle(.Sparkle, 1.0f64, 2.0f64, 3.0f64, SpawnParams.defaults(), mut rng)
+    assert sp.lifetime >= 5i32 && sp.lifetime <= 8i32
+    let sp_life: i32 = sp.lifetime
+    let ticks: i32 = 0i32
+    while step_particle_slot(mut sp, 0.0f64, false, false, false, mut rng) {
+        assert sp.x == 1.0f64 && sp.y == 2.0f64 && sp.z == 3.0f64
+        ticks += 1i32
+    }
+    assert ticks == sp_life
+
+    // Charge: stationary, lifetime 8..=11
+    let ch: ParticleSlot = make_particle(.Charge, 0.0f64, 5.0f64, 0.0f64, SpawnParams.defaults(), mut rng)
+    assert ch.lifetime >= 8i32 && ch.lifetime <= 11i32
+
+    // WaterCircle: lifetime 5..=7, tinted, fades after lifetime/2
+    let wparams: SpawnParams = SpawnParams { tint_rgb: 0x003F_76E4u32, size_arg: 1.0f32, override_limiter: false, always_show: false }
+    let wc: ParticleSlot = make_particle(.WaterCircle, 0.0f64, 63.05f64, 0.0f64, wparams, mut rng)
+    assert wc.lifetime >= 5i32 && wc.lifetime <= 7i32
+    assert wc.b > wc.r && wc.b > wc.g
+    let last_alpha: f32 = wc.alpha
+    while step_particle_slot(mut wc, 0.0f64, false, false, false, mut rng) {
+        assert wc.alpha <= last_alpha + 1.0e-6f32
+        last_alpha = wc.alpha
+    }
+    assert last_alpha < 1.0f32
+
+    // Soul: rises upward, lifetime 16..=20
+    let so: ParticleSlot = make_particle(.Soul, 0.0f64, 64.0f64, 0.0f64, SpawnParams.defaults(), mut rng)
+    assert so.lifetime >= 16i32 && so.lifetime <= 20i32
+    assert so.yd >= 0.1f64 && so.yd <= 0.2f64
+    let _k: bool = step_particle_slot(mut so, 63.0f64, true, false, false, mut rng)
+    assert so.y > 64.0f64
+
+    // Slime: alpha 0.8, gravity 1.0, stops and pops +0.1 once on landing (no infinite float)
+    let sl: ParticleSlot = make_particle(.BigSlimeBlob, 0.0f64, 64.02f64, 0.0f64, SpawnParams { tint_rgb: 0xFFFFFFu32, size_arg: 2.0f32, override_limiter: false, always_show: false }, mut rng)
+    assert sl.alpha == 0.8f32 && sl.gravity == 1.0f32
+    assert sl.lifetime >= 10i32 && sl.lifetime <= 16i32
+    sl.yd = -0.2f64
+    assert step_particle_slot(mut sl, 64.0f64, true, false, false, mut rng)
+    assert sl.on_ground && sl.gravity == 0.0f32 && sl.yd == 0.0f64
+    let settled_y: f64 = sl.y
+    assert std.f64.abs(settled_y - 64.12f64) < 1.0e-6f64
+    assert step_particle_slot(mut sl, 64.0f64, true, false, false, mut rng)
+    assert !sl.on_ground && std.f64.abs(sl.y - settled_y) < 1.0e-6f64
+
+    // SolidFalling (Bone): age==1 upward burst, fixed roll, lifetime 20..=52
+    let bn: ParticleSlot = make_particle(.Bone, 0.0f64, 70.0f64, 0.0f64, SpawnParams.defaults(), mut rng)
+    assert bn.lifetime >= 20i32 && bn.lifetime <= 52i32
+    let r0: f32 = bn.roll
+    assert step_particle_slot(mut bn, 60.0f64, true, false, false, mut rng)
+    assert bn.age == 1i32 && bn.yd >= 0.3f64 && bn.yd <= 0.4f64
+    assert bn.roll == r0
+
+    // Feather: spins while airborne, freezes landed_roll after touching ground
+    let ft: ParticleSlot = make_particle(.Feather, 0.0f64, 70.0f64, 0.0f64, SpawnParams.defaults(), mut rng)
+    assert std.f32.abs(std.f32.abs(ft.rot_speed) - 0.03f32) < 1.0e-6f32
+    let fr0: f32 = ft.roll
+    assert step_particle_slot(mut ft, 60.0f64, true, false, false, mut rng)
+    assert ft.roll != fr0
+    // Force landing after age 10
+    ft.age = 11i32
+    ft.y = 60.05f64
+    ft.yd = -0.2f64
+    assert step_particle_slot(mut ft, 60.0f64, true, false, false, mut rng)
+    assert ft.on_ground
+    let expected_roll: f32 = ft.roll
+    assert step_particle_slot(mut ft, 60.0f64, true, false, false, mut rng)
+    assert ft.has_landed && ft.roll == expected_roll && ft.o_roll == expected_roll
+    assert step_particle_slot(mut ft, 60.0f64, true, false, false, mut rng)
+    assert ft.roll == expected_roll
+}
+
+test "vfx_batch_flat_water_circle_fullbright_sparkle_and_back_to_front_sort" {
+    let pool: ParticlePool = ParticlePool.new()
+    let rng: JavaRandom = JavaRandom.from_seed(7u64)
+    let cam_pos: marrow.Vec3d = marrow.Vec3d { x: 10000.0f64, y: 65.0f64, z: -20000.0f64 }
+    let cam: marrow.CameraPose = marrow.CameraPose {
+        x: cam_pos.x, y: cam_pos.y, z: cam_pos.z,
+        yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32, dim: 0i32, pad: 0u64,
+    }
+    // Near sparkle (z + 2) and far water circle (z + 10)
+    assert pool.spawn(.Sparkle, cam_pos.x, cam_pos.y, cam_pos.z + 2.0f64, cam_pos, .All, SpawnParams.defaults(), mut rng)
+    assert pool.spawn(.WaterCircle, cam_pos.x, cam_pos.y - 1.0f64, cam_pos.z + 10.0f64, cam_pos, .All, SpawnParams { tint_rgb: 0x003F_76E4u32, size_arg: 1.0f32, override_limiter: false, always_show: false }, mut rng)
+    pool.slots[0u64].block_light = 0u8
+    pool.slots[0u64].sky_light = 0u8
+    pool.slots[1u64].block_light = 0u8
+    pool.slots[1u64].sky_light = 15u8
+
+    let dark_env: LightEnv = LightEnv { dim: 0i32, sky_factor: 1.0f32 }
+    let quads: u64 = pool.build_vfx_batch(cam, dark_env)
+    assert quads == 2u64
+
+    // Quad 0 must be the FAR water circle (all 4 Y coords identical == -1.0, flat horizontal!).
+    let y0: f32 = read_f32_le(pool.verts.view_of(), 4u64)
+    let y1: f32 = read_f32_le(pool.verts.view_of(), 28u64)
+    let y2: f32 = read_f32_le(pool.verts.view_of(), 52u64)
+    let y3: f32 = read_f32_le(pool.verts.view_of(), 76u64)
+    assert std.f32.abs(y0 - (-1.0f32)) < 1.0e-4f32
+    assert y0 == y1 && y1 == y2 && y2 == y3
+    // Verify RGBA8_UNORM byte order [R, G, B, A] = [0x3F, 0x76, 0xE4, 0xFF]
+    assert pool.verts[20u64] == 0x3Fu8
+    assert pool.verts[21u64] == 0x76u8
+    assert pool.verts[22u64] == 0xE4u8
+    assert pool.verts[23u64] == 0xFFu8
+
+    // Quad 1 must be the NEAR sparkle, fullbright (255, 255, 255, 255) even with 0/0 light!
+    assert pool.verts[96u64 + 20u64] == 255u8
+    assert pool.verts[96u64 + 21u64] == 255u8
+    assert pool.verts[96u64 + 22u64] == 255u8
+    assert pool.verts[96u64 + 23u64] == 255u8
+}
+
+test "particle_status_distance_and_pool_caps" {
+    let pool: ParticlePool = ParticlePool.new()
+    let rng: JavaRandom = JavaRandom.from_seed(42u64)
+    let cam: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+
+    // MINIMAL blocks all normal spawns
+    assert !pool.spawn(.Sparkle, 1.0f64, 0.0f64, 0.0f64, cam, .Minimal, SpawnParams.defaults(), mut rng)
+    // > 32 blocks blocks normal spawns
+    assert !pool.spawn(.Sparkle, 33.0f64, 0.0f64, 0.0f64, cam, .All, SpawnParams.defaults(), mut rng)
+    // NaN/Inf rejected
+    assert !pool.spawn(.Sparkle, std.f64.NAN, 0.0f64, 0.0f64, cam, .All, SpawnParams.defaults(), mut rng)
+    assert !pool.spawn(.Sparkle, std.f64.INFINITY, 0.0f64, 0.0f64, cam, .All, SpawnParams.defaults(), mut rng)
+    // override_limiter bypasses both distance and MINIMAL
+    let forced: SpawnParams = SpawnParams { tint_rgb: 0xFFFFFFu32, size_arg: 1.0f32, override_limiter: true, always_show: false }
+    assert pool.spawn(.Sparkle, 50.0f64, 0.0f64, 0.0f64, cam, .Minimal, forced, mut rng)
+
+    // DECREASED keeps roughly 2/3
+    let kept: u32 = 0u32
+    let i: u32 = 0u32
+    while i < 300u32 {
+        if calculate_particle_level(.Decreased, false, mut rng) != ParticleStatus.Minimal {
+            kept += 1u32
+        }
+        i += 1u32
+    }
+    assert kept > 150u32 && kept < 250u32
+
+    // Per-tick cap (256) and total cap (2048) never overflow
+    pool.clear()
+    let t: u32 = 0u32
+    while t < 12u32 {
+        pool.begin_tick()
+        let k: u32 = 0u32
+        while k < 300u32 {
+            let _ok: bool = pool.spawn(.Sparkle, 1.0f64, 1.0f64, 1.0f64, cam, .All, SpawnParams.defaults(), mut rng)
+            k += 1u32
+        }
+        assert pool.spawned_this_tick == MAX_SPAWNS_PER_TICK
+        t += 1u32
+    }
+    assert pool.count == MAX_PARTICLES
+    assert pool.slots.len() == MAX_PARTICLES
+}
+
+test "all_seven_trigger_rules_parity" {
+    let pool: ParticlePool = ParticlePool.new()
+    let cds: HitCooldownTable = HitCooldownTable.new()
+    let kh: KnownHashes = KnownHashes.new()
+    let cfg: Config = Config.defaults()
+    cfg.hit_particle_entries.push("minecraft:cow/minecraft:heart")
+    let regs: CompiledRegistries = CompiledRegistries.from_config(cfg)
+    let rng: JavaRandom = JavaRandom.from_seed(999u64)
+    let cam: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 65.0f64, z: 0.0f64 }
+
+    // Hit particles: chicken variants, attack damage scaling, 10-tick cooldown, non-living attacker ignored, external particle
+    let ext: [ExternalParticleSpawn; 16] = [ExternalParticleSpawn.empty(); 16]
+    let ev: HitEventInput = HitEventInput {
+        target_key: 1u64, target_type_hash: kh.ent_chicken, target_alive: true,
+        attacker_is_living: false, pos: cam, bb_height: 0.7f32,
+        has_attack_damage: true, attack_damage: 6.0f32, chicken_variant: .Warm,
+    }
+    assert spawn_hit_particles_for_event(mut pool, mut cds, regs.hit, kh, true, ev, cam, .All, mut ext, mut rng) == (0u32, 0u32)
+    ev.attacker_is_living = true
+    // (int)(6.0 * 0.5) = 3 -> loop 0..=3 = 4 particles, all WarmFeather
+    let (n1, e1): (u32, u32) = spawn_hit_particles_for_event(mut pool, mut cds, regs.hit, kh, true, ev, cam, .All, mut ext, mut rng)
+    assert n1 == 4u32 && e1 == 0u32
+    assert pool.slots[0u64].kind == ParticleKind.WarmFeather
+    // Cooldown suppresses repeat hit for 9 ticks, allows on tick 10
+    assert spawn_hit_particles_for_event(mut pool, mut cds, regs.hit, kh, true, ev, cam, .All, mut ext, mut rng) == (0u32, 0u32)
+    let ct: u32 = 0u32
+    while ct < 9u32 { cds.tick(); ct += 1u32 }
+    assert !cds.is_ready(1u64)
+    cds.tick()
+    assert cds.is_ready(1u64)
+    // Cap at 10 -> 11 particles for huge attack damage
+    ev.attack_damage = 500.0f32
+    ev.chicken_variant = .Cold
+    let (n2, _e2): (u32, u32) = spawn_hit_particles_for_event(mut pool, mut cds, regs.hit, kh, true, ev, cam, .All, mut ext, mut rng)
+    assert n2 == 11u32
+    assert pool.slots[4u64].kind == ParticleKind.ColdFeather
+    // External vanilla particle entry
+    ev.target_key = 2u64
+    ev.target_type_hash = prim.id_hash_full("minecraft:cow")
+    ev.attack_damage = 4.0f32
+    let (n3, e3): (u32, u32) = spawn_hit_particles_for_event(mut pool, mut cds, regs.hit, kh, true, ev, cam, .All, mut ext, mut rng)
+    assert n3 == 0u32 && e3 == 3u32
+    assert ext[0u64].particle_hash == prim.id_hash_full("minecraft:heart")
+
+    // Slime blobs: size 1/2/4 and non-slime pass-through
+    pool.clear()
+    assert !spawn_slime_blob_at(mut pool, true, false, 2i32, 0.0f64, 64.0f64, 0.0f64, cam, .All, mut rng)
+    assert spawn_slime_blob_at(mut pool, true, true, 1i32, 0.0f64, 64.0f64, 0.0f64, cam, .All, mut rng)
+    assert spawn_slime_blob_at(mut pool, true, true, 2i32, 0.0f64, 64.0f64, 0.0f64, cam, .All, mut rng)
+    assert spawn_slime_blob_at(mut pool, true, true, 4i32, 0.0f64, 64.0f64, 0.0f64, cam, .All, mut rng)
+    assert pool.slots[0u64].kind == ParticleKind.SmallSlimeBlob
+    assert pool.slots[1u64].kind == ParticleKind.MediumSlimeBlob
+    assert pool.slots[2u64].kind == ParticleKind.BigSlimeBlob
+
+    // Shiny armor: skips local first-person and baby zombie; spawns in 3rd person
+    pool.clear()
+    let fp_hits: u32 = 0u32
+    let bz_hits: u32 = 0u32
+    let tp_hits: u32 = 0u32
+    let k: u32 = 0u32
+    while k < 200u32 {
+        if try_spawn_shiny_armor(mut pool, true, true, true, true, false, false, 0x0Fu8, cam, cam, .All, mut rng) { fp_hits += 1u32 }
+        if try_spawn_shiny_armor(mut pool, true, true, false, false, true, false, 0x0Fu8, cam, cam, .All, mut rng) { bz_hits += 1u32 }
+        if try_spawn_shiny_armor(mut pool, true, true, true, false, false, true, 0x08u8, cam, cam, .All, mut rng) { tp_hits += 1u32 }
+        k += 1u32
+    }
+    assert fp_hits == 0u32 && bz_hits == 0u32 && tp_hits > 0u32
+
+    // Water circles: shown predicate and non-rain rejection
+    let we: WaterCircleEnv = WaterCircleEnv {
+        enabled: true, is_paused: false, particle_status: .All,
+        has_player: true, player_under_water: false, is_overworld: true, is_raining: true,
+    }
+    assert water_circles_shown(we)
+    we.player_under_water = true
+    assert !water_circles_shown(we)
+    we.player_under_water = false
+    we.is_paused = true
+    assert !water_circles_shown(we)
+    assert water_circle_sample_count(0i32, 16i32, mut rng) == 0u32
+    assert water_circle_sample_count(10i32, -1i32, mut rng) == 0u32
+    let sc: u32 = water_circle_sample_count(10i32, 16i32, mut rng)
+    assert sc >= 6u32 && sc <= 15u32
+    assert !try_spawn_water_circle_sample(mut pool, 0i32, 63i32, 0i32, false, true, true, true, true, 0x3F76E4u32, cam, .All, mut rng)
+    assert !try_spawn_water_circle_sample(mut pool, 0i32, 63i32, 0i32, true, false, true, true, true, 0x3F76E4u32, cam, .All, mut rng)
+
+    // Shiny block completely buried (mask 0x3F) never spawns
+    let buried: u32 = 0u32
+    let bi: u32 = 0u32
+    while bi < 100u32 {
+        buried += sample_animate_tick_block(mut pool, 0i32, 64i32, 0i32, false, false, false, true, true, 0x3Fu8, cam, .All, mut rng)
+        bi += 1u32
+    }
+    assert buried == 0u32
+}
+
+test "config_defaults_parsers_and_fuzz" {
+    let d: Config = Config.defaults()
+    assert config_is_default(d)
+    assert d.hit_particle_entries.len() == 7u64
+    assert d.shiny_armor_entries.len() == 8u64
+    assert d.shiny_block_entries.len() == 4u64
+    assert d.slime_color == 8978297u32
+    assert d.water_circles.density == 10i32 && d.water_circles.radius == 16i32
+
+    // Round-trip lists including JSON array syntax and explicit empty sentinel
+    let enc: str = format_list_cfg(d.hit_particle_entries.view_of())
+    let dec: Vec<str> = parse_list_cfg(enc, true)
+    assert str_slice_eq(d.hit_particle_entries.view_of(), dec.view_of())
+    assert parse_list_cfg("[]", true).len() == 0u64
+    assert parse_list_cfg("  [\"minecraft:skeleton/visuality:bone\", \"bad\", \"a/b/c\", \"/x\", \"x/\"] ", true).len() == 1u64
+    assert parse_list_cfg("[\"#minecraft:gold_ores\", \"diamond_block\", \"#\", \"BAD:UPPER\", \"a:b:c\"]", false).len() == 2u64
+
+    // Color & int & bool edge cases
+    assert parse_rgb_cfg("#88FF79", 0u32) == 8978297u32
+    assert parse_rgb_cfg("0x88ff79", 0u32) == 8978297u32
+    assert parse_rgb_cfg("8978297", 0u32) == 8978297u32
+    assert parse_rgb_cfg("-1", 7u32) == 7u32
+    assert parse_rgb_cfg("99999999", 7u32) == 7u32
+    assert parse_rgb_cfg("#GGGGGG", 7u32) == 7u32
+    assert try_parse_i32("2147483647") == .Some(2147483647i32)
+    assert try_parse_i32("-2147483648") == .Some(-2147483648i32)
+    assert try_parse_i32("2147483648").is_none()
+    assert try_parse_i32("12px").is_none()
+    assert parse_bool_cfg("TRUE", false)
+    assert !parse_bool_cfg("Off", true)
+    assert parse_bool_cfg("maybe", true)
+
+    // Deterministic fuzz of 1000 messy UTF-8/ASCII strings across all parsers (zero traps, bounded output).
+    let rng: JavaRandom = JavaRandom.from_seed(0xF00D_BAADu64)
+    let alphabet: str = "abc019:_/-#.,;[]\"' \t\n\rXYZ+!@$"
+    let fi: u32 = 0u32
+    while fi < 1000u32 {
+        let len: u64 = rng.next_int(64i32).to_u64()
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len + 8u64)
+        let j: u64 = 0u64
+        while j < len {
+            if rng.next_int(20i32) == 0i32 {
+                // Valid 2-byte UTF-8 (U+00E9) to exercise non-ASCII boundary safety.
+                buf.push_byte(0xC3u8)
+                buf.push_byte(0xA9u8)
+            } else {
+                let ci: u64 = rng.next_int(alphabet.len().to_i32()).to_u64()
+                buf.push_byte(alphabet.byte(ci))
+            }
+            j += 1u64
+        }
+        let s: str = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+        let _b: bool = parse_bool_cfg(s, false)
+        let iv: i32 = parse_i32_cfg(s, 10i32, MIN_WATER_DENSITY, MAX_WATER_DENSITY)
+        assert iv >= MIN_WATER_DENSITY && iv <= MAX_WATER_DENSITY
+        let cv: u32 = parse_rgb_cfg(s, SLIME_COLOR_VANILLA)
+        assert cv <= 0x00FF_FFFFu32
+        let lh: Vec<str> = parse_list_cfg(s, true)
+        assert lh.len() <= MAX_LIST_ENTRIES
+        let li: u64 = 0u64
+        while li < lh.len() {
+            assert is_valid_hit_entry(lh[li])
+            li += 1u64
+        }
+        let lb: Vec<str> = parse_list_cfg(s, false)
+        assert lb.len() <= MAX_LIST_ENTRIES
+        let _cmd: ClientCommand = parse_client_command(s)
+        fi += 1u32
+    }
+
+    // Command parsing
+    assert parse_client_command("/visuality") == .OpenConfig
+    assert parse_client_command("visuality config") == .OpenConfig
+    assert parse_client_command("/visuality reload") == .ReloadConfig
+    assert parse_client_command("/visuality reset") == .ResetConfig
+    assert parse_client_command("/visuality status") == .Status
+    assert parse_client_command("/visuality toggle blocks") == .Toggle(.ShinyBlocks)
+    assert parse_client_command("/visuality bogus") == .Help
+    assert parse_client_command("/visuality2") == .Ignore
+    assert parse_client_command("/gamemode creative") == .Ignore
+}

@@ -1,0 +1,751 @@
+namespace visuality
+
+// Client-side configuration matching upstream `visuality.config.VisualityConfig`
+// (`0.8.0+26.4`: all 15 fields, exact defaults, and fail-closed parsers).
+//
+// Persisted via `marrow.Save.cfg_get` / `cfg_set` into `<game_dir>/config/visuality.bcfg`.
+// Session-only UI state (such as whether the config screen is open) is never persisted.
+
+/// Total number of upstream `VisualityConfig` fields (counting nested `waterCircles.*`).
+pub const CONFIG_OPTION_COUNT: u32 = 15u32
+
+/// Default `waterCircles.density` (upstream `10`).
+pub const DEFAULT_WATER_DENSITY: i32 = 10i32
+/// Default `waterCircles.radius` (upstream `16`).
+pub const DEFAULT_WATER_RADIUS: i32 = 16i32
+
+/// Minimum allowed `waterCircles.density` (`0` disables spawning, matching upstream `<= 0`).
+pub const MIN_WATER_DENSITY: i32 = 0i32
+/// Maximum allowed `waterCircles.density` (prevents unbounded per-tick sampling).
+pub const MAX_WATER_DENSITY: i32 = 256i32
+
+/// Minimum allowed `waterCircles.radius` (`0` disables spawning, matching upstream `<= 0`).
+pub const MIN_WATER_RADIUS: i32 = 0i32
+/// Maximum allowed `waterCircles.radius` (matches `32`-block camera particle radius).
+pub const MAX_WATER_RADIUS: i32 = 64i32
+
+/// Maximum entries retained in each configurable string list (`hit`, `armor`, `blocks`).
+pub const MAX_LIST_ENTRIES: u64 = 256u64
+/// Maximum UTF-8 byte length of a single list entry.
+pub const MAX_ENTRY_BYTES: u64 = 128u64
+/// Maximum UTF-8 byte length accepted when parsing a serialized list or JSON config.
+pub const MAX_LIST_RAW_BYTES: u64 = 32_768u64
+
+/// Config key: `slimeEnabled`.
+pub const CFG_SLIME_ENABLED: str = "slimeEnabled"
+/// Config key: `slimeColor` (retained for schema fidelity with upstream `0.8.0+26.4`).
+pub const CFG_SLIME_COLOR: str = "slimeColor"
+/// Config key: `chargeEnabled`.
+pub const CFG_CHARGE_ENABLED: str = "chargeEnabled"
+/// Config key: `sparkleEnabled` (retained for schema fidelity; commented out in upstream UI).
+pub const CFG_SPARKLE_ENABLED: str = "sparkleEnabled"
+/// Config key: `soulEnabled`.
+pub const CFG_SOUL_ENABLED: str = "soulEnabled"
+/// Config key: `waterCircles.enabled`.
+pub const CFG_WATER_ENABLED: str = "waterCircles.enabled"
+/// Config key: `waterCircles.colored`.
+pub const CFG_WATER_COLORED: str = "waterCircles.colored"
+/// Config key: `waterCircles.density`.
+pub const CFG_WATER_DENSITY: str = "waterCircles.density"
+/// Config key: `waterCircles.radius`.
+pub const CFG_WATER_RADIUS: str = "waterCircles.radius"
+/// Config key: `hitParticlesEnabled`.
+pub const CFG_HIT_ENABLED: str = "hitParticlesEnabled"
+/// Config key: `hitParticleEntries` (comma-separated `entity/particle` pairs; `[]` for empty).
+pub const CFG_HIT_ENTRIES: str = "hitParticleEntries"
+/// Config key: `shinyArmorEnabled`.
+pub const CFG_ARMOR_ENABLED: str = "shinyArmorEnabled"
+/// Config key: `shinyArmorEntries` (comma-separated `ns:item` or `#ns:tag`; `[]` for empty).
+pub const CFG_ARMOR_ENTRIES: str = "shinyArmorEntries"
+/// Config key: `shinyBlocksEnabled`.
+pub const CFG_BLOCKS_ENABLED: str = "shinyBlocksEnabled"
+/// Config key: `shinyBlockEntries` (comma-separated `ns:block` or `#ns:tag`; `[]` for empty).
+pub const CFG_BLOCKS_ENTRIES: str = "shinyBlockEntries"
+
+/// Sentinel stored in `.bcfg` for an explicitly cleared (empty) string list.
+pub const EMPTY_LIST_SENTINEL: str = "[]"
+/// Internal sentinel distinguishing an unset `.bcfg` key from an empty value.
+priv const UNSET_SENTINEL: str = "__visuality_unset__"
+
+/// Nested `VisualityConfig.WaterCirclesConfigOption`.
+@derive(Copy, Eq)
+pub struct WaterCirclesConfig {
+    /// Base number of rain-ripple samples per client tick (`0..=256`, default `10`).
+    pub density: i32
+    /// Square sampling diameter around the player in blocks (`0..=64`, default `16`).
+    pub radius: i32
+    /// Whether rain water circles are enabled (default `true`).
+    pub enabled: bool
+    /// Whether water circles are tinted by biome water color (default `true`).
+    pub colored: bool
+}
+
+/// Complete `VisualityConfig` matching upstream `0.8.0+26.4`.
+pub struct Config {
+    /// Replace slime landing particles with `visuality:*_slime_blob` (default `true`).
+    pub slime_enabled: bool
+    /// Stored 24-bit RGB slime color (`0x00RRGGBB`, default `8978297` = `0x88FF79`).
+    /// Retained from upstream `VisualityConfig`; upstream `0.8.0+26.4` leaves `SlimeParticle` untinted
+    /// because `big_slime_blob_0..2.png` are pre-colored green.
+    pub slime_color: u32
+    /// Spawn `visuality:charge` around charged creepers (default `true`).
+    pub charge_enabled: bool
+    /// Legacy `sparkleEnabled` field kept for upstream schema parity (default `true`).
+    pub sparkle_enabled: bool
+    /// Spawn `visuality:soul` on `#minecraft:wither_summon_base_blocks` (default `true`).
+    pub soul_enabled: bool
+    /// Rain ripple options (`waterCircles`).
+    pub water_circles: WaterCirclesConfig
+    /// Spawn configured hit particles when a living entity is struck (default `true`).
+    pub hit_particles_enabled: bool
+    /// Configured `entity/particle` entries (`DEFAULT_HIT_PARTICLES`).
+    pub hit_particle_entries: Vec<str>
+    /// Spawn `visuality:sparkle` on living entities wearing shiny armor (default `true`).
+    pub shiny_armor_enabled: bool
+    /// Configured shiny armor item IDs or `#item_tag` entries (`DEFAULT_SHINY_ARMOR`).
+    pub shiny_armor_entries: Vec<str>
+    /// Spawn `visuality:sparkle` around exposed faces of shiny blocks (default `true`).
+    pub shiny_blocks_enabled: bool
+    /// Configured shiny block IDs or `#block_tag` entries (`DEFAULT_SHINY_BLOCKS`).
+    pub shiny_block_entries: Vec<str>
+}
+
+/// Returns the 7 exact upstream `VisualityConfig.DEFAULT_HIT_PARTICLES` entries.
+pub fn default_hit_particles() -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity<str>(7u64)
+    v.push("minecraft:skeleton/visuality:bone")
+    v.push("minecraft:skeleton_horse/visuality:bone")
+    v.push("minecraft:stray/visuality:bone")
+    v.push("minecraft:wither_skeleton/visuality:wither_bone")
+    v.push("minecraft:chicken/visuality:feather")
+    v.push("minecraft:villager/visuality:emerald")
+    v.push("minecraft:zombie_villager/visuality:emerald")
+    v
+}
+
+/// Returns the 8 exact upstream `VisualityConfig.DEFAULT_SHINY_ARMOR` entries.
+pub fn default_shiny_armor() -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity<str>(8u64)
+    v.push("minecraft:golden_helmet")
+    v.push("minecraft:golden_chestplate")
+    v.push("minecraft:golden_leggings")
+    v.push("minecraft:golden_boots")
+    v.push("minecraft:diamond_helmet")
+    v.push("minecraft:diamond_chestplate")
+    v.push("minecraft:diamond_leggings")
+    v.push("minecraft:diamond_boots")
+    v
+}
+
+/// Returns the 4 exact upstream `VisualityConfig.DEFAULT_SHINY_BLOCKS` entries.
+pub fn default_shiny_blocks() -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity<str>(4u64)
+    v.push("#minecraft:gold_ores")
+    v.push("#minecraft:diamond_ores")
+    v.push("#minecraft:emerald_ores")
+    v.push("minecraft:amethyst_cluster")
+    v
+}
+
+/// Returns default `WaterCirclesConfig`.
+@budget(max_heap_allocs: 0)
+pub fn WaterCirclesConfig.defaults() -> WaterCirclesConfig {
+    WaterCirclesConfig {
+        density: DEFAULT_WATER_DENSITY
+        radius: DEFAULT_WATER_RADIUS
+        enabled: true
+        colored: true
+    }
+}
+
+/// Returns a fresh `Config` with exact upstream `0.8.0+26.4` defaults.
+pub fn Config.defaults() -> Config {
+    Config {
+        slime_enabled: true
+        slime_color: SLIME_COLOR_VANILLA
+        charge_enabled: true
+        sparkle_enabled: true
+        soul_enabled: true
+        water_circles: WaterCirclesConfig.defaults()
+        hit_particles_enabled: true
+        hit_particle_entries: default_hit_particles()
+        shiny_armor_enabled: true
+        shiny_armor_entries: default_shiny_armor()
+        shiny_blocks_enabled: true
+        shiny_block_entries: default_shiny_blocks()
+    }
+}
+
+/// Clones a `Vec<str>` cleanly.
+pub fn clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Returns a deep copy of `cfg`.
+pub fn clone_config(cfg: Config) -> Config {
+    Config {
+        slime_enabled: cfg.slime_enabled
+        slime_color: cfg.slime_color
+        charge_enabled: cfg.charge_enabled
+        sparkle_enabled: cfg.sparkle_enabled
+        soul_enabled: cfg.soul_enabled
+        water_circles: cfg.water_circles
+        hit_particles_enabled: cfg.hit_particles_enabled
+        hit_particle_entries: clone_str_vec(cfg.hit_particle_entries.view_of())
+        shiny_armor_enabled: cfg.shiny_armor_enabled
+        shiny_armor_entries: clone_str_vec(cfg.shiny_armor_entries.view_of())
+        shiny_blocks_enabled: cfg.shiny_blocks_enabled
+        shiny_block_entries: clone_str_vec(cfg.shiny_block_entries.view_of())
+    }
+}
+
+/// Returns `true` when two string slices contain identical entries in order.
+@budget(max_heap_allocs: 0)
+pub fn str_slice_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `a` and `b` have identical values across all 15 fields.
+@budget(max_heap_allocs: 0)
+pub fn config_eq(a: Config, b: Config) -> bool {
+    a.slime_enabled == b.slime_enabled
+        && a.slime_color == b.slime_color
+        && a.charge_enabled == b.charge_enabled
+        && a.sparkle_enabled == b.sparkle_enabled
+        && a.soul_enabled == b.soul_enabled
+        && a.water_circles == b.water_circles
+        && a.hit_particles_enabled == b.hit_particles_enabled
+        && a.shiny_armor_enabled == b.shiny_armor_enabled
+        && a.shiny_blocks_enabled == b.shiny_blocks_enabled
+        && str_slice_eq(a.hit_particle_entries.view_of(), b.hit_particle_entries.view_of())
+        && str_slice_eq(a.shiny_armor_entries.view_of(), b.shiny_armor_entries.view_of())
+        && str_slice_eq(a.shiny_block_entries.view_of(), b.shiny_block_entries.view_of())
+}
+
+/// Returns `true` when `cfg` matches all upstream defaults.
+pub fn config_is_default(cfg: Config) -> bool {
+    let d: Config = Config.defaults()
+    config_eq(cfg, d)
+}
+
+/// Clamps `v` into `[lo, hi]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Returns `true` if byte `b` is a valid Minecraft `Identifier` namespace character (`[a-z0-9_.-]`).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_ns_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+}
+
+/// Returns `true` if byte `b` is a valid Minecraft `Identifier` path character (`[a-z0-9_./-]`).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_path_byte(b: u8) -> bool {
+    is_valid_ns_byte(b) || b == '/'
+}
+
+/// Validates a Minecraft `Identifier` (`path` or `namespace:path`, ASCII only, `1..=MAX_ENTRY_BYTES`).
+/// When `allow_slash` is `false`, rejects `/` (used for `entity/particle` pairs split on `/`).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_identifier_bytes(s: str, start: u64, end: u64, allow_slash: bool) -> bool {
+    if end <= start || end > s.len() || (end - start) > MAX_ENTRY_BYTES {
+        return false
+    }
+    let colon_pos: u64 = end
+    let i: u64 = start
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b == ':' {
+            if colon_pos != end {
+                return false
+            }
+            colon_pos = i
+        }
+        i += 1u64
+    }
+    if colon_pos == end {
+        // Bare path (defaults to `minecraft:`).
+        let j: u64 = start
+        while j < end {
+            let b: u8 = s.byte(j)
+            let ok: bool = if allow_slash { is_valid_path_byte(b) } else { is_valid_ns_byte(b) }
+            if !ok {
+                return false
+            }
+            j += 1u64
+        }
+        return true
+    }
+    if colon_pos == start || colon_pos + 1u64 >= end {
+        return false
+    }
+    let ni: u64 = start
+    while ni < colon_pos {
+        if !is_valid_ns_byte(s.byte(ni)) {
+            return false
+        }
+        ni += 1u64
+    }
+    let pi: u64 = colon_pos + 1u64
+    while pi < end {
+        let b: u8 = s.byte(pi)
+        let ok: bool = if allow_slash { is_valid_path_byte(b) } else { is_valid_ns_byte(b) }
+        if !ok {
+            return false
+        }
+        pi += 1u64
+    }
+    true
+}
+
+/// Validates a shiny item or block entry (`ns:path`, `path`, `#ns:path`, or `#path`).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_id_or_tag(entry: str) -> bool {
+    let n: u64 = entry.len()
+    if n == 0u64 || n > MAX_ENTRY_BYTES {
+        return false
+    }
+    let start: u64 = if entry.byte(0u64) == '#' { 1u64 } else { 0u64 }
+    is_valid_identifier_bytes(entry, start, n, true)
+}
+
+/// Validates a hit-particle entry (`entity_id/particle_id`, matching upstream `entry.split("/")`).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_hit_entry(entry: str) -> bool {
+    let n: u64 = entry.len()
+    if n < 3u64 || n > MAX_ENTRY_BYTES {
+        return false
+    }
+    let slash: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if entry.byte(i) == '/' {
+            if slash != n {
+                return false
+            }
+            slash = i
+        }
+        i += 1u64
+    }
+    if slash == n || slash == 0u64 || slash + 1u64 >= n {
+        return false
+    }
+    is_valid_identifier_bytes(entry, 0u64, slash, false)
+        && is_valid_identifier_bytes(entry, slash + 1u64, n, false)
+}
+
+/// Normalizes a validated identifier (`path` -> `minecraft:path`, `ns:path` unchanged).
+/// Returns `.None` if `raw` is not a valid identifier.
+pub fn normalize_identifier(raw: str, allow_slash: bool) -> Option<str> {
+    let t: str = raw.trim()
+    if !is_valid_identifier_bytes(t, 0u64, t.len(), allow_slash) {
+        return .None
+    }
+    if t.contains(":") {
+        .Some(t)
+    } else {
+        let out: str = "minecraft:"
+        out.push(t)
+        .Some(out)
+    }
+}
+
+/// Splits and normalizes a `entity/particle` entry into `(entity_id, particle_id)`.
+pub fn split_hit_entry(raw: str) -> Option<(str, str)> {
+    let t: str = raw.trim()
+    if !is_valid_hit_entry(t) {
+        return .None
+    }
+    let slash: u64 = 0u64
+    while slash < t.len() && t.byte(slash) != '/' {
+        slash += 1u64
+    }
+    // `is_valid_hit_entry` guarantees pure ASCII, so byte slices are UTF-8 boundaries.
+    let lhs: str = t[0u64..slash].clone()
+    let rhs: str = t[(slash + 1u64)..t.len()].clone()
+    let .Some(ent) = normalize_identifier(lhs, false) else { return .None }
+    let .Some(part) = normalize_identifier(rhs, false) else { return .None }
+    .Some((ent, part))
+}
+
+/// Parses a boolean config string (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`, ASCII case-insensitive).
+pub fn parse_bool_cfg(raw: str, fallback: bool) -> bool {
+    let t: str = raw.trim()
+    if t.len() == 0u64 || t.len() > 8u64 {
+        return fallback
+    }
+    if ascii_eq_ci(t, "true") || t == "1" || ascii_eq_ci(t, "yes") || ascii_eq_ci(t, "on") {
+        true
+    } else if ascii_eq_ci(t, "false") || t == "0" || ascii_eq_ci(t, "no") || ascii_eq_ci(t, "off") {
+        false
+    } else {
+        fallback
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses a strict signed decimal `i32` (no overflow, no trailing junk).
+pub fn try_parse_i32(raw: str) -> Option<i32> {
+    let t: str = raw.trim()
+    if t.len() == 0u64 || t.len() > 16u64 {
+        return .None
+    }
+    let neg: bool = false
+    let i: u64 = 0u64
+    if t.byte(0u64) == '-' {
+        neg = true
+        i = 1u64
+    } else if t.byte(0u64) == '+' {
+        i = 1u64
+    }
+    if i >= t.len() {
+        return .None
+    }
+    let acc: i64 = 0i64
+    let limit: i64 = if neg { 2_147_483_648i64 } else { 2_147_483_647i64 }
+    while i < t.len() {
+        let b: u8 = t.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10i64 + (b - '0').to_i64()
+        if acc > limit {
+            return .None
+        }
+        i += 1u64
+    }
+    let signed: i64 = if neg { -acc } else { acc }
+    .Some(signed.to_i32())
+}
+
+/// Parses an `i32` config string, clamping to `[lo, hi]` or returning `fallback` if invalid.
+pub fn parse_i32_cfg(raw: str, fallback: i32, lo: i32, hi: i32) -> i32 {
+    match try_parse_i32(raw) {
+        .Some(v) => clamp_i32(v, lo, hi),
+        .None => clamp_i32(fallback, lo, hi),
+    }
+}
+
+/// Parses a 24-bit RGB color from `#RRGGBB`, `0xRRGGBB`, or decimal `0..=16777215`.
+pub fn parse_rgb_cfg(raw: str, fallback: u32) -> u32 {
+    let t: str = raw.trim()
+    let n: u64 = t.len()
+    if n == 7u64 && t.byte(0u64) == '#' {
+        return parse_hex6(t, 1u64) ?? (fallback & 0x00FF_FFFFu32)
+    }
+    if n == 8u64 && t.byte(0u64) == '0' && (t.byte(1u64) == 'x' || t.byte(1u64) == 'X') {
+        return parse_hex6(t, 2u64) ?? (fallback & 0x00FF_FFFFu32)
+    }
+    match try_parse_i32(t) {
+        .Some(v) => {
+            if v >= 0i32 && v <= 0x00FF_FFFFi32 {
+                v.to_u32()
+            } else {
+                fallback & 0x00FF_FFFFu32
+            }
+        },
+        .None => fallback & 0x00FF_FFFFu32,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_hex6(s: str, off: u64) -> Option<u32> {
+    if off + 6u64 > s.len() {
+        return .None
+    }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let .Some(d) = prim.hex_nibble(s.byte(off + i)) else { return .None }
+        acc = (acc << 4u32) | d.to_u32()
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Formats an `i32` as decimal text.
+pub fn format_i32_cfg(v: i32) -> str {
+    let s: str = ""
+    std.text.push_i64(mut s, v.to_i64())
+    s
+}
+
+/// Formats a 24-bit RGB color as decimal text (matching upstream `SlimeColors.VANILLA`).
+pub fn format_u32_cfg(v: u32) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, (v & 0x00FF_FFFFu32).to_u64())
+    s
+}
+
+/// Formats a boolean as `"true"` or `"false"`.
+@budget(max_heap_allocs: 0)
+pub fn format_bool_cfg(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+/// Serializes a validated list of entries as a single-line comma-separated string (`"[]"` if empty).
+pub fn format_list_cfg(entries: [str]) -> str {
+    if entries.len() == 0u64 {
+        return EMPTY_LIST_SENTINEL.clone()
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    let written: u64 = 0u64
+    while i < entries.len() && written < MAX_LIST_ENTRIES {
+        let item: str = entries[i].trim()
+        if item.len() > 0u64 && item.len() <= MAX_ENTRY_BYTES && !item.contains(",") && !item.contains("\n") && !item.contains("\r") {
+            if written > 0u64 {
+                out.push(",")
+            }
+            out.push(item)
+            written += 1u64
+        }
+        i += 1u64
+    }
+    if written == 0u64 {
+        EMPTY_LIST_SENTINEL.clone()
+    } else {
+        out
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn push_ascii_token(mut out: Vec<str>, raw: str, start: u64, end: u64, is_hit: bool) {
+    if out.len() >= MAX_LIST_ENTRIES {
+        return
+    }
+    let a: u64 = start
+    let b: u64 = end
+    while a < b && is_ascii_ws(raw.byte(a)) {
+        a += 1u64
+    }
+    while b > a && is_ascii_ws(raw.byte(b - 1u64)) {
+        b -= 1u64
+    }
+    // Strip optional matching double quotes (for JSON-array-formatted inputs).
+    if b >= a + 2u64 && raw.byte(a) == '"' && raw.byte(b - 1u64) == '"' {
+        a += 1u64
+        b -= 1u64
+    }
+    if b <= a || (b - a) > MAX_ENTRY_BYTES {
+        return
+    }
+    // Verify pure ASCII before slicing so arbitrary UTF-8 fuzz inputs can never trap.
+    let k: u64 = a
+    while k < b {
+        if raw.byte(k) >= 0x80u8 {
+            return
+        }
+        k += 1u64
+    }
+    let tok: str = raw[a..b].clone()
+    let ok: bool = if is_hit { is_valid_hit_entry(tok) } else { is_valid_id_or_tag(tok) }
+    if ok {
+        out.push(move tok)
+    }
+}
+
+/// Parses a comma/newline/semicolon-separated or JSON-array list of entries.
+///
+/// Fail-closed: rejects oversized inputs (`> MAX_LIST_RAW_BYTES`), skips malformed
+/// or non-ASCII tokens without trapping, caps at `MAX_LIST_ENTRIES`, and treats `"[]"`
+/// as an explicitly empty list.
+pub fn parse_list_cfg(raw: str, is_hit: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MAX_LIST_RAW_BYTES {
+        return out
+    }
+    let a: u64 = 0u64
+    let b: u64 = n
+    while a < b && is_ascii_ws(raw.byte(a)) {
+        a += 1u64
+    }
+    while b > a && is_ascii_ws(raw.byte(b - 1u64)) {
+        b -= 1u64
+    }
+    if b >= a + 2u64 && raw.byte(a) == '[' && raw.byte(b - 1u64) == ']' {
+        a += 1u64
+        b -= 1u64
+    }
+    let seg_start: u64 = a
+    let i: u64 = a
+    while i < b {
+        let ch: u8 = raw.byte(i)
+        if ch == ',' || ch == '\n' || ch == '\r' || ch == ';' {
+            push_ascii_token(mut out, raw, seg_start, i, is_hit)
+            seg_start = i + 1u64
+            if out.len() >= MAX_LIST_ENTRIES {
+                return out
+            }
+        }
+        i += 1u64
+    }
+    push_ascii_token(mut out, raw, seg_start, b, is_hit)
+    out
+}
+
+/// Sanitizes an entry list, keeping only valid entries up to `MAX_LIST_ENTRIES`.
+pub fn sanitize_list(entries: [str], is_hit: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < entries.len() && out.len() < MAX_LIST_ENTRIES {
+        let t: str = entries[i].trim()
+        let ok: bool = if is_hit { is_valid_hit_entry(t) } else { is_valid_id_or_tag(t) }
+        if ok {
+            out.push(move t)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Returns a clamped, validated copy of `cfg`.
+pub fn sanitize_config(cfg: Config) -> Config {
+    Config {
+        slime_enabled: cfg.slime_enabled
+        slime_color: cfg.slime_color & 0x00FF_FFFFu32
+        charge_enabled: cfg.charge_enabled
+        sparkle_enabled: cfg.sparkle_enabled
+        soul_enabled: cfg.soul_enabled
+        water_circles: WaterCirclesConfig {
+            density: clamp_i32(cfg.water_circles.density, MIN_WATER_DENSITY, MAX_WATER_DENSITY)
+            radius: clamp_i32(cfg.water_circles.radius, MIN_WATER_RADIUS, MAX_WATER_RADIUS)
+            enabled: cfg.water_circles.enabled
+            colored: cfg.water_circles.colored
+        }
+        hit_particles_enabled: cfg.hit_particles_enabled
+        hit_particle_entries: sanitize_list(cfg.hit_particle_entries.view_of(), true)
+        shiny_armor_enabled: cfg.shiny_armor_enabled
+        shiny_armor_entries: sanitize_list(cfg.shiny_armor_entries.view_of(), false)
+        shiny_blocks_enabled: cfg.shiny_blocks_enabled
+        shiny_block_entries: sanitize_list(cfg.shiny_block_entries.view_of(), false)
+    }
+}
+
+priv fn load_list_or_default(key: str, is_hit: bool, move fallback: Vec<str>) -> Vec<str> needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, UNSET_SENTINEL)
+    if raw == UNSET_SENTINEL {
+        return fallback
+    }
+    let t: str = raw.trim()
+    if t == EMPTY_LIST_SENTINEL {
+        return Vec.new<str>()
+    }
+    if t.len() == 0u64 || t.len() > MAX_LIST_RAW_BYTES {
+        return fallback
+    }
+    parse_list_cfg(t, is_hit)
+}
+
+/// Loads all 15 options from `config/visuality.bcfg` via `marrow.Save.cfg_get`,
+/// falling back cleanly to upstream defaults for missing or malformed entries.
+pub fn load_config() -> Config needs { marrow.Save } {
+    let d: Config = Config.defaults()
+    Config {
+        slime_enabled: parse_bool_cfg(marrow.Save.cfg_get(CFG_SLIME_ENABLED, "true"), d.slime_enabled)
+        slime_color: parse_rgb_cfg(marrow.Save.cfg_get(CFG_SLIME_COLOR, "8978297"), d.slime_color)
+        charge_enabled: parse_bool_cfg(marrow.Save.cfg_get(CFG_CHARGE_ENABLED, "true"), d.charge_enabled)
+        sparkle_enabled: parse_bool_cfg(marrow.Save.cfg_get(CFG_SPARKLE_ENABLED, "true"), d.sparkle_enabled)
+        soul_enabled: parse_bool_cfg(marrow.Save.cfg_get(CFG_SOUL_ENABLED, "true"), d.soul_enabled)
+        water_circles: WaterCirclesConfig {
+            density: parse_i32_cfg(marrow.Save.cfg_get(CFG_WATER_DENSITY, "10"), d.water_circles.density, MIN_WATER_DENSITY, MAX_WATER_DENSITY)
+            radius: parse_i32_cfg(marrow.Save.cfg_get(CFG_WATER_RADIUS, "16"), d.water_circles.radius, MIN_WATER_RADIUS, MAX_WATER_RADIUS)
+            enabled: parse_bool_cfg(marrow.Save.cfg_get(CFG_WATER_ENABLED, "true"), d.water_circles.enabled)
+            colored: parse_bool_cfg(marrow.Save.cfg_get(CFG_WATER_COLORED, "true"), d.water_circles.colored)
+        }
+        hit_particles_enabled: parse_bool_cfg(marrow.Save.cfg_get(CFG_HIT_ENABLED, "true"), d.hit_particles_enabled)
+        hit_particle_entries: load_list_or_default(CFG_HIT_ENTRIES, true, default_hit_particles())
+        shiny_armor_enabled: parse_bool_cfg(marrow.Save.cfg_get(CFG_ARMOR_ENABLED, "true"), d.shiny_armor_enabled)
+        shiny_armor_entries: load_list_or_default(CFG_ARMOR_ENTRIES, false, default_shiny_armor())
+        shiny_blocks_enabled: parse_bool_cfg(marrow.Save.cfg_get(CFG_BLOCKS_ENABLED, "true"), d.shiny_blocks_enabled)
+        shiny_block_entries: load_list_or_default(CFG_BLOCKS_ENTRIES, false, default_shiny_blocks())
+    }
+}
+
+/// Persists all 15 sanitized options to `config/visuality.bcfg` via `marrow.Save.cfg_set`.
+pub fn save_config(cfg: Config) needs { marrow.Save } {
+    let s: Config = sanitize_config(cfg)
+    marrow.Save.cfg_set(CFG_SLIME_ENABLED, format_bool_cfg(s.slime_enabled))
+    marrow.Save.cfg_set(CFG_SLIME_COLOR, format_u32_cfg(s.slime_color))
+    marrow.Save.cfg_set(CFG_CHARGE_ENABLED, format_bool_cfg(s.charge_enabled))
+    marrow.Save.cfg_set(CFG_SPARKLE_ENABLED, format_bool_cfg(s.sparkle_enabled))
+    marrow.Save.cfg_set(CFG_SOUL_ENABLED, format_bool_cfg(s.soul_enabled))
+    marrow.Save.cfg_set(CFG_WATER_ENABLED, format_bool_cfg(s.water_circles.enabled))
+    marrow.Save.cfg_set(CFG_WATER_COLORED, format_bool_cfg(s.water_circles.colored))
+    marrow.Save.cfg_set(CFG_WATER_DENSITY, format_i32_cfg(s.water_circles.density))
+    marrow.Save.cfg_set(CFG_WATER_RADIUS, format_i32_cfg(s.water_circles.radius))
+    marrow.Save.cfg_set(CFG_HIT_ENABLED, format_bool_cfg(s.hit_particles_enabled))
+    marrow.Save.cfg_set(CFG_HIT_ENTRIES, format_list_cfg(s.hit_particle_entries.view_of()))
+    marrow.Save.cfg_set(CFG_ARMOR_ENABLED, format_bool_cfg(s.shiny_armor_enabled))
+    marrow.Save.cfg_set(CFG_ARMOR_ENTRIES, format_list_cfg(s.shiny_armor_entries.view_of()))
+    marrow.Save.cfg_set(CFG_BLOCKS_ENABLED, format_bool_cfg(s.shiny_blocks_enabled))
+    marrow.Save.cfg_set(CFG_BLOCKS_ENTRIES, format_list_cfg(s.shiny_block_entries.view_of()))
+}
+
+/// Reads a boolean host-published config flag (such as `ui.mc_pause_screen`).
+pub fn read_host_flag(key: str) -> bool needs { marrow.Core } {
+    parse_bool_cfg(marrow.Core.cfg_get_str(key, "0"), false)
+}
+
+/// Looks up `key` in the active Minecraft/mod locale via `marrow.Assets.localize`,
+/// returning `fallback` when absent or invalid UTF-8.
+pub fn localize_or(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let buf: [u8; 256] = [0u8; 256]
+    let kh: u64 = prim.id_hash_full(key)
+    let n: u32 = marrow.Assets.localize(kh, mut buf)
+    if n == 0u32 || n > 256u32 {
+        return fallback.clone()
+    }
+    let slice: [u8] = buf[0u64..n.to_u64()]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { .. } => fallback.clone(),
+    }
+}

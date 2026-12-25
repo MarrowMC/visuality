@@ -1,0 +1,209 @@
+namespace visuality
+
+// Deterministic 128x128 RGBA8 particle sprite atlas built directly from
+// `assets/visuality/textures/particle/*.png` (36 sprites in an 8x8 grid of
+// 16x16 cells, sampled with nearest-neighbor filtering).
+//
+// Uploaded once via `marrow.Gpu.texture_upload_rgba8` and freed in `on_shutdown`.
+// `soul_0..10` are original clean-room MIT sprites (see `THIRD_PARTY_NOTICES.md`).
+
+/// Width and height of the packed square particle atlas in texels.
+pub const ATLAS_SIZE: u32 = 128u32
+/// Cell pitch of the 8x8 atlas grid in texels.
+pub const ATLAS_CELL: u32 = 16u32
+/// Number of sprite cells per atlas row.
+pub const ATLAS_COLS: u32 = 8u32
+/// Total number of packed particle sprites (`0..35`).
+pub const SPRITE_COUNT: u32 = 36u32
+
+/// Atlas sprite index for `visuality:sparkle_0`.
+pub const SPR_SPARKLE_0: u8 = 0u8
+/// Atlas sprite index for `visuality:sparkle_1`.
+pub const SPR_SPARKLE_1: u8 = 1u8
+/// Atlas sprite index for `visuality:sparkle_2`.
+pub const SPR_SPARKLE_2: u8 = 2u8
+/// Atlas sprite index for `visuality:sparkle_3`.
+pub const SPR_SPARKLE_3: u8 = 3u8
+/// Atlas sprite index for `visuality:sparkle_4`.
+pub const SPR_SPARKLE_4: u8 = 4u8
+/// Atlas sprite index for `visuality:sparkle_5`.
+pub const SPR_SPARKLE_5: u8 = 5u8
+/// Atlas sprite index for `visuality:bone`.
+pub const SPR_BONE: u8 = 6u8
+/// Atlas sprite index for `visuality:wither_bone`.
+pub const SPR_WITHER_BONE: u8 = 7u8
+/// Atlas sprite index for `visuality:emerald`.
+pub const SPR_EMERALD: u8 = 8u8
+/// Atlas sprite index for `visuality:feather`.
+pub const SPR_FEATHER: u8 = 9u8
+/// Atlas sprite index for `visuality:cold_feather`.
+pub const SPR_COLD_FEATHER: u8 = 10u8
+/// Atlas sprite index for `visuality:warm_feather`.
+pub const SPR_WARM_FEATHER: u8 = 11u8
+/// Atlas sprite index for `visuality:big_slime_blob_0`.
+pub const SPR_BIG_SLIME_BLOB_0: u8 = 12u8
+/// Atlas sprite index for `visuality:big_slime_blob_1`.
+pub const SPR_BIG_SLIME_BLOB_1: u8 = 13u8
+/// Atlas sprite index for `visuality:big_slime_blob_2`.
+pub const SPR_BIG_SLIME_BLOB_2: u8 = 14u8
+/// Atlas sprite index for `visuality:charge_0`.
+pub const SPR_CHARGE_0: u8 = 15u8
+/// Atlas sprite index for `visuality:charge_1`.
+pub const SPR_CHARGE_1: u8 = 16u8
+/// Atlas sprite index for `visuality:charge_2`.
+pub const SPR_CHARGE_2: u8 = 17u8
+/// Atlas sprite index for `visuality:charge_3`.
+pub const SPR_CHARGE_3: u8 = 18u8
+/// Atlas sprite index for `visuality:empty`.
+pub const SPR_EMPTY: u8 = 19u8
+/// Atlas sprite index for `visuality:water_circle_0`.
+pub const SPR_WATER_CIRCLE_0: u8 = 20u8
+/// Atlas sprite index for `visuality:water_circle_1`.
+pub const SPR_WATER_CIRCLE_1: u8 = 21u8
+/// Atlas sprite index for `visuality:water_circle_2`.
+pub const SPR_WATER_CIRCLE_2: u8 = 22u8
+/// Atlas sprite index for `visuality:water_circle_3`.
+pub const SPR_WATER_CIRCLE_3: u8 = 23u8
+/// Atlas sprite index for `visuality:water_circle_4`.
+pub const SPR_WATER_CIRCLE_4: u8 = 24u8
+/// Atlas sprite index for `visuality:soul_0`.
+pub const SPR_SOUL_0: u8 = 25u8
+/// Atlas sprite index for `visuality:soul_1`.
+pub const SPR_SOUL_1: u8 = 26u8
+/// Atlas sprite index for `visuality:soul_2`.
+pub const SPR_SOUL_2: u8 = 27u8
+/// Atlas sprite index for `visuality:soul_3`.
+pub const SPR_SOUL_3: u8 = 28u8
+/// Atlas sprite index for `visuality:soul_4`.
+pub const SPR_SOUL_4: u8 = 29u8
+/// Atlas sprite index for `visuality:soul_5`.
+pub const SPR_SOUL_5: u8 = 30u8
+/// Atlas sprite index for `visuality:soul_6`.
+pub const SPR_SOUL_6: u8 = 31u8
+/// Atlas sprite index for `visuality:soul_7`.
+pub const SPR_SOUL_7: u8 = 32u8
+/// Atlas sprite index for `visuality:soul_8`.
+pub const SPR_SOUL_8: u8 = 33u8
+/// Atlas sprite index for `visuality:soul_9`.
+pub const SPR_SOUL_9: u8 = 34u8
+/// Atlas sprite index for `visuality:soul_10`.
+pub const SPR_SOUL_10: u8 = 35u8
+
+/// Normalized UV rectangle `(u0, v0, u1, v1)` for one sprite in the 128x128 atlas.
+@derive(Copy, Eq)
+pub struct SpriteUv {
+    /// Left U coordinate (`0.0..=1.0`).
+    pub u0: f32
+    /// Top V coordinate (`0.0..=1.0`).
+    pub v0: f32
+    /// Right U coordinate (`0.0..=1.0`).
+    pub u1: f32
+    /// Bottom V coordinate (`0.0..=1.0`).
+    pub v1: f32
+}
+
+/// Total non-transparent texels written by `build_atlas_rgba8`.
+pub const ATLAS_OPAQUE_TEXELS: u32 = 808u32
+
+/// Returns the native square dimension (`8`, `12`, or `16`) of `sprite_idx` (`0` if invalid).
+@budget(max_heap_allocs: 0)
+pub fn sprite_texel_size(sprite_idx: u8) -> u32 {
+    if sprite_idx >= 36u8 {
+        0u32
+    } else if sprite_idx >= SPR_BIG_SLIME_BLOB_0 && sprite_idx <= SPR_BIG_SLIME_BLOB_2 {
+        12u32
+    } else if sprite_idx >= SPR_WATER_CIRCLE_0 {
+        16u32
+    } else {
+        8u32
+    }
+}
+
+/// Returns the exact normalized UV rectangle for `sprite_idx` inside the 128x128 atlas.
+@budget(max_heap_allocs: 0)
+pub fn sprite_uv(sprite_idx: u8) -> SpriteUv {
+    let sz: u32 = sprite_texel_size(sprite_idx)
+    if sz == 0u32 {
+        return SpriteUv { u0: 0.0f32, v0: 0.0f32, u1: 0.0f32, v1: 0.0f32 }
+    }
+    let idx: u32 = sprite_idx.to_u32()
+    let col: u32 = idx % ATLAS_COLS
+    let row: u32 = idx / ATLAS_COLS
+    let ox: f32 = (col * ATLAS_CELL).to_f32()
+    let oy: f32 = (row * ATLAS_CELL).to_f32()
+    let inv: f32 = 1.0f32 / 128.0f32
+    let sf: f32 = sz.to_f32()
+    SpriteUv {
+        u0: ox * inv
+        v0: oy * inv
+        u1: (ox + sf) * inv
+        v1: (oy + sf) * inv
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hex_byte(s: str, off: u64) -> u8 {
+    let hi: u8 = prim.hex_nibble(s.byte(off)) ?? 0u8
+    let lo: u8 = prim.hex_nibble(s.byte(off + 1u64)) ?? 0u8
+    (hi << 4u8) | lo
+}
+
+@budget(max_heap_allocs: 0)
+priv fn blit_hex_pixels(mut rgba: [u8], packed: str) {
+    let n: u64 = packed.len()
+    let i: u64 = 0u64
+    while i + 12u64 <= n {
+        let x: u64 = hex_byte(packed, i).to_u64()
+        let y: u64 = hex_byte(packed, i + 2u64).to_u64()
+        if x < 128u64 && y < 128u64 {
+            let dst: u64 = (y * 128u64 + x) * 4u64
+            rgba[dst] = hex_byte(packed, i + 4u64)
+            rgba[dst + 1u64] = hex_byte(packed, i + 6u64)
+            rgba[dst + 2u64] = hex_byte(packed, i + 8u64)
+            rgba[dst + 3u64] = hex_byte(packed, i + 10u64)
+        }
+        i += 12u64
+    }
+}
+
+/// Allocates and populates the tightly packed 128x128 RGBA8 sprite atlas (65,536 bytes).
+pub fn build_atlas_rgba8() -> Vec<u8> {
+    let total: u64 = 128u64 * 128u64 * 4u64
+    let rgba: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    blit_hex_pixels(mut rgba, "0304ddf2f8ff")
+    blit_hex_pixels(mut rgba, "1303ddf2f8ff1204ddf2f8ff1304ddf2f8ff1404ddf2f8ff1305ddf2f8ff")
+    blit_hex_pixels(mut rgba, "2303ddf2f8ff2204ddf2f8ff2404ddf2f8ff2305ddf2f8ff")
+    blit_hex_pixels(mut rgba, "3302ddf2f8ff3303ddf2f8ff3104ddf2f8ff3204ddf2f8ff3404ddf2f8ff3504ddf2f8ff3305ddf2f8ff3306ddf2f8ff")
+    blit_hex_pixels(mut rgba, "4301ddf2f8ff4302ddf2f8ff4004ddf2f8ff4104ddf2f8ff4504ddf2f8ff4604ddf2f8ff4306ddf2f8ff4307ddf2f8ff")
+    blit_hex_pixels(mut rgba, "5301ddf2f8ff5004ddf2f8ff5604ddf2f8ff5307ddf2f8ff")
+    blit_hex_pixels(mut rgba, "6400b0b0b0ff6500b0b0b0ff6401b0b0b0ff6501c8c8c8ff6601c8c8c8ff6701969696ff6402b0b0b0ff6502dededeff6602969696ff6702969696ff6303b0b0b0ff6403dededeff6503969696ff6004b0b0b0ff6104b0b0b0ff6204b0b0b0ff6304dededeff6404969696ff6005b0b0b0ff6105dededeff6205dededeff6305969696ff6106b0b0b0ff6206c8c8c8ff6306969696ff6107969696ff6207969696ff")
+    blit_hex_pixels(mut rgba, "74002e2e33ff75002e2e33ff74012e2e33ff75014b4a4fff76014b4a4fff77011d1c22ff74022e2e33ff7502616166ff76021d1c22ff77021d1c22ff73032e2e33ff7403616166ff75031d1c22ff70042e2e33ff71042e2e33ff72042e2e33ff7304616166ff74041d1c22ff70052e2e33ff7105616166ff7205616166ff73051d1c22ff71062e2e33ff72064b4a4fff73061d1c22ff71071d1c22ff72071d1c22ff")
+    blit_hex_pixels(mut rgba, "03100a7a20ff0410115311ff02110a7a20ff0311dbffebff04110bac35ff0511115311ff01120a7a20ff021282f6adff0312dbffebff041217dd62ff0512118428ff0612115311ff01130a7a20ff0213dbffebff0313dbffebff041317dd62ff051317dd62ff0613115311ff0114115311ff021417dd62ff031417dd62ff0414118428ff0514118428ff06140b420bff0115115311ff021582f6adff031517dd62ff0415118428ff05150bac35ff06150b420bff0216115311ff031617dd62ff0416118428ff05160b420bff0317115311ff04170b420bff")
+    blit_hex_pixels(mut rgba, "1511edededff1611ffffffff1312ffffffff1412ffffffff1512c8c8c8ff1612edededff1113f2f2f2ff1213ffffffff1313dededeff1413b9b9b9ff1513dededeff1114d7d7d7ff1214b0b0b0ff1314b0b0b0ff1414d7d7d7ff1514f2f2f2ff1015b9b9b9ff1115b9b9b9ff1215dededeff1315ffffffff1415f2f2f2ff")
+    blit_hex_pixels(mut rgba, "25129c97aaff2612a7a1b9ff2313a7a1b9ff2413a7a1b9ff251385728dff26139c97aaff21149c97aaff2214a7a1b9ff2314938da3ff24146b647bff25149c97aaff2115938da3ff2215625c6eff2315625c6eff2415938da3ff2515a7a1b9ff20166b647bff21166b647bff2216938da3ff2316a7a1b9ff24169c97aaff")
+    blit_hex_pixels(mut rgba, "3511ffc56eff3611ffdd95ff3312ffdd95ff3412ffdd95ff3512f28d4dff3612ffc56eff3113ffc56eff3213ffdd95ff3313f3ac60ff3413dc7539ff3513ffc56eff3114f3ac60ff3214dc7136ff3314dc7136ff3414f3ac60ff3514ffdd95ff3015dc7539ff3115dc7539ff3215f3ac60ff3315ffdd95ff3415ffc56eff")
+    blit_hex_pixels(mut rgba, "4413519a3eff4513519a3eff46134a8038ff47134a8038ff43144a8038ff4414519a3eff451494d67cff461494d67cff471475b964ff48144a8038ff42154a8038ff4315519a3eff441594d67cff451594d67cff4615519a3eff4715519a3eff4815519a3eff49154a8038ff4216446e39ff431675b964ff441694d67cff4516519a3eff4616519a3eff47164a8038ff481675b964ff491694d67cff4a16446e39ff4117446e39ff4217519a3eff431775b964ff441775b964ff4517446e39ff4617446e39ff471775b964ff4817519a3eff49174a8038ff4a17446e39ff4118446e39ff4218446e39ff4318446e39ff4418519a3eff4518519a3eff4618446e39ff4718446e39ff4818446e39ff4918446e39ff4419446e39ff4519446e39ff4619446e39ff")
+    blit_hex_pixels(mut rgba, "5614519a3eff5714519a3eff5515519a3eff561594d67cff571594d67cff58154a8038ff5316519a3eff5416519a3eff551675b964ff561675b964ff5716519a3eff5816519a3eff59164a8038ff5217519a3eff531775b964ff5417519a3eff5517446e39ff56174a8038ff5717519a3eff581775b964ff5917446e39ff5218446e39ff5318446e39ff5418519a3eff5518519a3eff5618446e39ff5718446e39ff5818446e39ff5419446e39ff5519446e39ff5619446e39ff")
+    blit_hex_pixels(mut rgba, "6516519a3eff6616519a3eff6317519a3eff6417519a3eff65174a8038ff661775b964ff67174a8038ff6218519a3eff631894d67cff641875b964ff65184a8038ff6618519a3eff671875b964ff6818446e39ff62194a8038ff6319446e39ff6419519a3eff6519519a3eff66194a8038ff6719446e39ff6819446e39ff631a446e39ff641a446e39ff651a446e39ff")
+    blit_hex_pixels(mut rgba, "73118bfbffff73128bfbffff73138bfbffff7413e9ffffff76138bfbffff77134cf9ffff71144cf9ffff72148bfbffff74148bfbffff7514e9ffffff70154cf9ffff7515e9ffffff76168bfbffff76178bfbffff")
+    blit_hex_pixels(mut rgba, "03218bfbffff04218bfbffff05214cf9ffff0122d2feffff0222d2feffff01238bfbffff0323d2feffff01248bfbffff04248bfbffff")
+    blit_hex_pixels(mut rgba, "15204cf9ffff15218bfbffff13228bfbffff1422d2feffff1522d2feffff1622d2feffff12234cf9ffff16238bfbffff16244cf9ffff")
+    blit_hex_pixels(mut rgba, "21238bfbffff21248bfbffff2125d2feffff2225d2feffff23258bfbffff20268bfbffff23264cf9ffff")
+    blit_hex_pixels(mut rgba, "4726eeeeeeff4826eeeeeeff4627eeeeeeff4927eeeeeeff4628eeeeeeff4928eeeeeeff4729eeeeeeff4829eeeeeeff")
+    blit_hex_pixels(mut rgba, "5725eeeeeeff5825eeeeeeff5626eeeeeeff5926eeeeeeff5527eeeeeeff5a27eeeeeeff5528eeeeeeff5a28eeeeeeff5629eeeeeeff5929eeeeeeff572aeeeeeeff582aeeeeeeff")
+    blit_hex_pixels(mut rgba, "6624eeeeeeff6724eeeeeeff6824eeeeeeff6924eeeeeeff6525eeeeeeff6a25eeeeeeff6426eeeeeeff6b26eeeeeeff6427eeeeeeff6b27eeeeeeff6428eeeeeeff6b28eeeeeeff6429eeeeeeff6b29eeeeeeff652aeeeeeeff6a2aeeeeeeff662beeeeeeff672beeeeeeff682beeeeeeff692beeeeeeff")
+    blit_hex_pixels(mut rgba, "7623eeeeeeff7723eeeeeeff7823eeeeeeff7923eeeeeeff7524eeeeeeff7a24eeeeeeff7425eeeeeeff7b25eeeeeeff7326eeeeeeff7c26eeeeeeff7327eeeeeeff7c27eeeeeeff7328eeeeeeff7c28eeeeeeff7329eeeeeeff7c29eeeeeeff742aeeeeeeff7b2aeeeeeeff752beeeeeeff7a2beeeeeeff762ceeeeeeff772ceeeeeeff782ceeeeeeff792ceeeeeeff")
+    blit_hex_pixels(mut rgba, "0632eeeeeeff0732eeeeeeff0832eeeeeeff0932eeeeeeff0433eeeeeeff0533eeeeeeff0a33eeeeeeff0b33eeeeeeff0334eeeeeeff0c34eeeeeeff0335eeeeeeff0c35eeeeeeff0236eeeeeeff0d36eeeeeeff0237eeeeeeff0d37eeeeeeff0238eeeeeeff0d38eeeeeeff0239eeeeeeff0d39eeeeeeff033aeeeeeeff0c3aeeeeeeff033beeeeeeff0c3beeeeeeff043ceeeeeeff053ceeeeeeff0a3ceeeeeeff0b3ceeeeeeff063deeeeeeff073deeeeeeff083deeeeeeff093deeeeeeff")
+    blit_hex_pixels(mut rgba, "153a5641327d163a90725abe173a785d48cd183a5641327d143b5641327d153b785d48cd163b5c4636cd173b5c4636cd183b785d48cd193b403025c3143c403025c3153c5c4636cd163c261c14d7173c403025c3183c261c14d7193c5c4636cd1a3c5641327d143d5641327d153d403025c3163d5c4636cd173d5c4636cd183d403025c3193d403025c31a3d5641327d153e4c3a2d50163e5641327d173e5641327d193e4c3a2d50")
+    blit_hex_pixels(mut rgba, "26385641327d273890725abe2838785d48cd29385641327d24395641327d253990725abe2639785d48cd27395c4636cd28395c4636cd2939785d48cd2a395641327d243a785d48cd253a5c4636cd263a261c14d7273a5c4636cd283a261c14d7293a5c4636cd2a3a785d48cd2b3a403025c3243b403025c3253b5c4636cd263b5c4636cd273b261c14d7283b5c4636cd293b5c4636cd2a3b403025c32b3b5641327d243c5641327d253c403025c3263c5c4636cd273c5c4636cd283c5c4636cd293c5c4636cd2a3c403025c32b3c5641327d253d5641327d263d403025c3273d403025c3293d5641327d2a3d403025c3263e4c3a2d502a3e4c3a2d50")
+    blit_hex_pixels(mut rgba, "37365641327d383690725abe393690725abe3a365641327d35375641327d363790725abe3737785d48cd3837785d48cd39375c4636cd3a37785d48cd3b375641327d3538785d48cd36385c4636cd3738261c14d738385c4636cd3938261c14d73a385c4636cd3b38785d48cd3c38403025c33539403025c336395c4636cd37395c4636cd38395c4636cd39395c4636cd3a395c4636cd3b39403025c33c39403025c3353a403025c3363a5c4636cd373a5c4636cd383a261c14d7393a5c4636cd3a3a5c4636cd3b3a403025c33c3a5641327d343b5641327d353b403025c3363b5c4636cd373b5c4636cd383b403025c3393b5c4636cd3a3b5c4636cd3b3b403025c3343c5641327d353c5641327d363c403025c3373c403025c3393c5641327d3a3c403025c33b3c5641327d333d4c3a2d50343d5641327d393d4c3a2d503a3d5641327d")
+    blit_hex_pixels(mut rgba, "46355641327d473590725abe483590725abe4935785d48cd4a355641327d453690725abe4636785d48cd4736785d48cd48365c4636cd49365c4636cd4a36785d48cd4b365641327d44375641327d4537785d48cd4637261c14d747375c4636cd4837261c14d749375c4636cd4a37785d48cd4b37403025c34438403025c34538785d48cd46385c4636cd47385c4636cd48385c4636cd49385c4636cd4a38403025c344395641327d4539403025c346395c4636cd4739261c14d748395c4636cd49395c4636cd4a39403025c34b395641327d453a403025c3463a5c4636cd473a5c4636cd483a403025c3493a5c4636cd4a3a403025c34b3a5641327d463b403025c3473b403025c3483b5c4636cd493b5641327d4a3b403025c3473c5641327d483c403025c3493c403025c3463d4c3a2d50473d5641327d483d5641327d483e4c3a2d50")
+    blit_hex_pixels(mut rgba, "54345641327d553490725abe5634785d48cd57345641327d53355641327d543590725abe5535785d48cd5635785d48cd57355c4636cd5835785d48cd59355641327d5336785d48cd54365c4636cd5536261c14d756365c4636cd5736261c14d758365c4636cd5936785d48cd5a36403025c35337403025c354375c4636cd55375c4636cd56375c4636cd57375c4636cd58375c4636cd59375c4636cd5a37403025c353385641327d5438403025c355385c4636cd5638261c14d757385c4636cd58385c4636cd5938403025c35a385641327d54395641327d55395c4636cd56395c4636cd57395c4636cd5839403025c35939403025c35a395641327d553a5641327d563a403025c3573a403025c3583a403025c3593a403025c35a3a5641327d573b5641327d583b5641327d593b403025c35a3b5641327d583c4c3a2d50593c5641327d5a3c5641327d593d4c3a2d50")
+    blit_hex_pixels(mut rgba, "65335641327d663390725abe6733785d48cd68335641327d643490725abe6534785d48cd6634785d48cd67345c4636cd6834785d48cd69345641327d63355641327d6435785d48cd6535261c14d766355c4636cd67355c4636cd6835261c14d769355c4636cd6a35403025c363364c3a2d5065365c4636cd66365c4636cd6736261c14d768365c4636cd69365c4636cd6a365641327d6c364c3a2d5064375641327d65375c4636cd66375c4636cd6737261c14d768375c4636cd69375c4636cd6a37403025c364385641327d6538403025c366385c4636cd67385c4636cd6838403025c36938403025c36a385641327d65395641327d6639403025c36739403025c368395641327d69395641327d643a4c3a2d50653a5641327d663a403025c3643b4c3a2d50653b5641327d")
+    blit_hex_pixels(mut rgba, "77325641327d783290725abe7932785d48cd7a325641327d763390725abe7733785d48cd7833785d48cd79335c4636cd7a33785d48cd7b335641327d75345641327d7634785d48cd7734261c14d778345c4636cd7934261c14d77a345c4636cd7b34403025c375355641327d76355c4636cd77355c4636cd78355c4636cd79355c4636cd7a35403025c37b355641327d7636403025c377365c4636cd7836261c14d77936403025c37a365641327d75375641327d7637403025c377375c4636cd7837403025c379375641327d75385641327d76385641327d7738403025c37a384c3a2d5076394c3a2d5077395641327d773a4c3a2d50")
+    blit_hex_pixels(mut rgba, "05415641327d064190725abe0741785d48cd08415641327d04425641327d0542785d48cd06425c4636cd07425c4636cd0842785d48cd09425641327d04435641327d05435c4636cd0643261c14d707435c4636cd0843403025c309435641327d0544403025c306445c4636cd07445c4636cd08445641327d0645403025c30745403025c308455641327d0a454c3a2d5005464c3a2d5006465641327d07465641327d05474c3a2d5008484c3a2d50")
+    blit_hex_pixels(mut rgba, "14415641327d1541785d48cd16415641327d19414c3a2d501a415641327d13425641327d14425c4636cd15425c4636cd1642785d48cd17425641327d19425641327d1a425641327d14435641327d1543403025c316435641327d1a434c3a2d5015444c3a2d5016445641327d16454c3a2d50")
+    blit_hex_pixels(mut rgba, "25404c3a2d5023414c3a2d5024415641327d25415641327d2a414c3a2d5024425641327d25425641327d29424c3a2d502a425641327d25434c3a2d50")
+    blit_hex_pixels(mut rgba, "34404c3a2d503a404c3a2d5037414c3a2d50")
+    rgba
+}
