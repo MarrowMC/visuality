@@ -84,8 +84,8 @@ test "sim_shiny_block_and_soul_sprint_render_and_tex_cleanup" {
     let ore_sid: u32 = 11u32
     let soul_box: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.875f32, 1.0f32]
     let full_box: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
-    marrow.sim_register_block_state(sim, soul_sid, "minecraft:soul_sand", true, marrow.BLOCK_KNOWN | marrow.BLOCK_OCCLUDES | marrow.BLOCK_FULL_CUBE, 0.5f32, soul_box)
-    marrow.sim_register_block_state(sim, ore_sid, "minecraft:diamond_ore", true, marrow.BLOCK_KNOWN | marrow.BLOCK_OCCLUDES | marrow.BLOCK_FULL_CUBE, 3.0f32, full_box)
+    marrow.sim_register_block_state(sim, soul_sid, "minecraft:soul_sand", true, marrow.BLOCK_KNOWN | marrow.BLOCK_OCCLUDES | marrow.BLOCK_FULL_CUBE | marrow.BLOCK_SOLID_RENDER, 0.5f32, soul_box)
+    marrow.sim_register_block_state(sim, ore_sid, "minecraft:diamond_ore", true, marrow.BLOCK_KNOWN | marrow.BLOCK_OCCLUDES | marrow.BLOCK_FULL_CUBE | marrow.BLOCK_SOLID_RENDER, 3.0f32, full_box)
     marrow.sim_add_tag(sim, prim.id_hash_full(TAG_WITHER_SUMMON_BASE), resource.key_from_bits(prim.id_hash_full("minecraft:soul_sand")))
     marrow.sim_add_tag(sim, prim.id_hash_full("minecraft:diamond_ores"), resource.key_from_bits(prim.id_hash_full("minecraft:diamond_ore")))
 
@@ -224,4 +224,437 @@ test "sim_shiny_armor_entity_spawns_sparkles" {
         }
         on_shutdown()
     }
+}
+priv fn sim_bind_entity_type(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, def_id: u32, id: str) {
+    let key: u64 = (content.TBL_ENTITY.to_u8().to_u64() << 32u64) | def_id.to_u64()
+    let h: u64 = prim.id_hash_full(id)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.canonical_hashes.insert(key, h)
+    })
+}
+
+priv fn sim_set_rain(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, rain: f32) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let wi: marrow.WorldInfo = marrow.world_info_empty()
+        wi.day_time = 6000i64
+        wi.rain = rain
+        wi.min_y = -64i32
+        wi.height = 384i32
+        s.world_info.clear()
+        s.world_info.push(marrow.SimWorldInfoEntry { dim: 0i32, info: wi })
+    })
+}
+
+test "sim_pause_and_minimal_particles_gate" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    let _pe: ai.EntityId = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals(marrow.PLAYER_FLAG_ON_GROUND | marrow.PLAYER_FLAG_SPRINTING)))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.pos = marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 }
+    })
+    let soul_box: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.875f32, 1.0f32]
+    marrow.sim_register_block_state(sim, 10u32, "minecraft:soul_sand", true, marrow.BLOCK_KNOWN | marrow.BLOCK_SOLID_RENDER, 0.5f32, soul_box)
+    marrow.sim_add_tag(sim, prim.id_hash_full(TAG_WITHER_SUMMON_BASE), resource.key_from_bits(prim.id_hash_full("minecraft:soul_sand")))
+
+    // MINIMAL suppresses all spawns.
+    marrow.sim_set_client_opt_particles(sim, marrow.PARTICLE_STATUS_MINIMAL)
+    provide { marrow.SimHost(sim) } {
+        marrow.WorldWrite.set_block(0i32, 0i32, 63i32, 0i32, 10u32)
+        on_init()
+        let t: u32 = 0u32
+        while t < 30u32 { on_client_tick(); t += 1u32 }
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].particle_status == ParticleStatus.Minimal
+            assert sl[0u64].pool.total_spawned == 0u64
+            release_state(move lease)
+        } else { assert false }
+    }
+
+    // Switch to ALL -> spawn at least one soul particle, then pause -> age & total_spawned stay frozen!
+    marrow.sim_set_client_opt_particles(sim, marrow.PARTICLE_STATUS_ALL)
+    let before_tot: u64 = 0u64
+    let before_age: i32 = -1i32
+    provide { marrow.SimHost(sim) } {
+        let t: u32 = 0u32
+        while t < 40u32 {
+            on_client_tick()
+            if try_claim_state() is .Some(lease) {
+                let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+                let c: u64 = sl[0u64].pool.count
+                if c > 0u64 {
+                    before_tot = sl[0u64].pool.total_spawned
+                    before_age = sl[0u64].pool.slots[0u64].age
+                }
+                release_state(move lease)
+            }
+            if before_tot > 0u64 { break }
+            t += 1u32
+        }
+    }
+    assert before_tot > 0u64
+
+    marrow.sim_set_paused(sim, true)
+    provide { marrow.SimHost(sim) } {
+        let t: u32 = 0u32
+        while t < 25u32 { on_client_tick(); t += 1u32 }
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].is_paused
+            assert sl[0u64].pool.total_spawned == before_tot
+            assert sl[0u64].pool.slots[0u64].age == before_age
+            release_state(move lease)
+        } else { assert false }
+        on_shutdown()
+    }
+}
+
+test "sim_water_circles_biome_climate_roof_and_underwater" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    let _pe: ai.EntityId = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals(marrow.PLAYER_FLAG_ON_GROUND)))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.pos = marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 }
+    })
+    let no_box: [f32; 0] = []
+    let full_box: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    marrow.sim_register_block_state(sim, 20u32, "minecraft:water[level=0]", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_SOURCE | marrow.BLOCK_FLUID_ANY, 100.0f32, no_box)
+    marrow.sim_register_block_state(sim, 21u32, "minecraft:stone", true, marrow.BLOCK_KNOWN | marrow.BLOCK_SOLID_RENDER, 1.5f32, full_box)
+    sim_set_rain(sim, 1.0f32)
+
+    // Configure radius=1, density=6 so every sample hits (0, 0).
+    let swamp_clim: marrow.BiomeClimate = marrow.biome_climate_empty()
+    swamp_clim.precipitation = marrow.PRECIP_RAIN
+    swamp_clim.flags = marrow.CLIMATE_FLAG_WARM_ENOUGH_TO_RAIN | marrow.CLIMATE_FLAG_HAS_PRECIPITATION | marrow.CLIMATE_FLAG_CAN_HAVE_WEATHER | marrow.CLIMATE_FLAG_BLENDED_TINTS
+    swamp_clim.water_rgb = 0x0061_7B64u32
+    marrow.sim_set_biome_climate(sim, 0i32, 0i32, 63i32, 0i32, swamp_clim)
+    marrow.sim_set_biome_climate(sim, 0i32, 0i32, 64i32, 0i32, swamp_clim)
+    marrow.sim_set_heightmap_y(sim, 0i32, marrow.HEIGHTMAP_MOTION_BLOCKING, 0i32, 0i32, 64i32)
+
+    provide { marrow.SimHost(sim) } {
+        marrow.WorldWrite.set_block(0i32, 0i32, 63i32, 0i32, 20u32)
+        marrow.Save.cfg_set(CFG_WATER_RADIUS, "1")
+        marrow.Save.cfg_set(CFG_WATER_DENSITY, "6")
+        on_init()
+        on_client_tick()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].stats.water > 0u64
+            let p: ParticleSlot = sl[0u64].pool.slots[0u64]
+            assert p.kind == ParticleKind.WaterCircle
+            // Swamp water tint 0x617B64: green > red and green > blue.
+            assert p.g > p.r && p.g > p.b
+            sl[0u64].stats.water = 0u64
+            sl[0u64].pool.clear()
+            release_state(move lease)
+        } else { assert false }
+    }
+
+    // Desert (PRECIP_NONE) -> 0
+    let desert: marrow.BiomeClimate = swamp_clim
+    desert.precipitation = marrow.PRECIP_NONE
+    marrow.sim_set_biome_climate(sim, 0i32, 0i32, 64i32, 0i32, desert)
+    provide { marrow.SimHost(sim) } { on_client_tick() }
+
+    // Snow (PRECIP_SNOW) -> 0
+    let snow: marrow.BiomeClimate = swamp_clim
+    snow.precipitation = marrow.PRECIP_SNOW
+    snow.flags = marrow.CLIMATE_FLAG_HAS_PRECIPITATION | marrow.CLIMATE_FLAG_CAN_HAVE_WEATHER
+    marrow.sim_set_biome_climate(sim, 0i32, 0i32, 64i32, 0i32, snow)
+    provide { marrow.SimHost(sim) } { on_client_tick() }
+
+    // Under a stone roof at y=68 (heightmap returns 69) -> 0
+    marrow.sim_set_biome_climate(sim, 0i32, 0i32, 69i32, 0i32, swamp_clim)
+    marrow.sim_set_heightmap_y(sim, 0i32, marrow.HEIGHTMAP_MOTION_BLOCKING, 0i32, 0i32, 69i32)
+    provide { marrow.SimHost(sim) } {
+        marrow.WorldWrite.set_block(0i32, 0i32, 68i32, 0i32, 21u32)
+        on_client_tick()
+    }
+
+    // Underwater player over open rainy pond -> 0
+    marrow.sim_set_biome_climate(sim, 0i32, 0i32, 64i32, 0i32, swamp_clim)
+    marrow.sim_set_heightmap_y(sim, 0i32, marrow.HEIGHTMAP_MOTION_BLOCKING, 0i32, 0i32, 64i32)
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals(marrow.PLAYER_FLAG_UNDER_WATER)))
+    provide { marrow.SimHost(sim) } {
+        on_client_tick()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].stats.water == 0u64
+            release_state(move lease)
+        } else { assert false }
+        on_shutdown()
+    }
+}
+
+test "sim_hit_particles_damage_ring_variants_and_external" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    let _pe: ai.EntityId = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals(marrow.PLAYER_FLAG_ON_GROUND)))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.pos = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    })
+
+    let (chicken_id, cow_id): (ai.EntityId, ai.EntityId) = provide { marrow.SimHost(sim) } {
+        (
+            marrow.WorldWrite.spawn_entity(0u32, 0i32, marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 0.0f64 }, 0.2f32, 0.7f32, 4.0f32),
+            marrow.WorldWrite.spawn_entity(0u32, 0i32, marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 2.0f64 }, 0.45f32, 1.4f32, 10.0f32),
+        )
+    }
+    let sword_h: u64 = prim.id_hash_full("minecraft:diamond_sword")
+    marrow.sim_set_entity_visual_meta(sim, chicken_id, marrow.EntityVisualMeta {
+        variant_hash: prim.id_hash_full("minecraft:cold"), size: 0i32, flags: 0u32,
+    })
+    marrow.sim_set_item_attribute_modifier(sim, sword_h, 0u32, prim.id_hash_full("minecraft:attack_damage"), marrow.ENTITY_HAND_MAIN, 6.0f64)
+
+    provide { marrow.SimHost(sim) } {
+        marrow.Save.cfg_set(CFG_HIT_ENTRIES, "minecraft:chicken/visuality:feather,minecraft:cow/minecraft:heart")
+        on_init()
+    }
+
+    // 1. Cold chicken hit (variant + weapon dmg resolved via fallback opcodes) -> 4 ColdFeathers.
+    let ev1: marrow.ClientDamageEvent = marrow.client_damage_event_empty()
+    ev1.kind = marrow.CLIENT_DMG_KIND_HURT_CLIENT
+    ev1.flags = marrow.CLIENT_DMG_FLAG_TARGET_LIVING | marrow.CLIENT_DMG_FLAG_TARGET_ALIVE | marrow.CLIENT_DMG_FLAG_ATTACKER_LIVING
+    ev1.target = chicken_id
+    ev1.target_type_hash = prim.id_hash_full("minecraft:chicken")
+    ev1.target_pos = marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 0.0f64 }
+    ev1.target_bb_height = 0.7f32
+    ev1.weapon_hash = sword_h
+    let _s1: u64 = marrow.sim_push_client_damage_event(sim, ev1)
+
+    // 2. Duplicate DAMAGE_EVENT for the same chicken -> deduplicated by 10-tick cooldown.
+    let ev2: marrow.ClientDamageEvent = ev1
+    ev2.kind = marrow.CLIENT_DMG_KIND_DAMAGE_EVENT
+    let _s2: u64 = marrow.sim_push_client_damage_event(sim, ev2)
+
+    // 3. Fall damage (no ATTACKER_LIVING) on a second chicken -> ignored.
+    let ev3: marrow.ClientDamageEvent = ev1
+    ev3.target = ai.EntityId { bits: 503u64 }
+    ev3.flags = marrow.CLIENT_DMG_FLAG_TARGET_LIVING | marrow.CLIENT_DMG_FLAG_TARGET_ALIVE
+    let _s3: u64 = marrow.sim_push_client_damage_event(sim, ev3)
+
+    // 4. External particle entry: cow -> minecraft:heart via Gpu.spawn_client_particle.
+    let ev4: marrow.ClientDamageEvent = ev1
+    ev4.target = cow_id
+    ev4.target_type_hash = prim.id_hash_full("minecraft:cow")
+    ev4.flags = ev1.flags | marrow.CLIENT_DMG_FLAG_HAS_WEAPON_DMG
+    ev4.weapon_attack_damage = 4.0f32
+    let _s4: u64 = marrow.sim_push_client_damage_event(sim, ev4)
+
+    provide { marrow.SimHost(sim) } {
+        on_client_tick()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].stats.hit == 4u64
+            assert sl[0u64].stats.hit_ext == 3u64
+            assert sl[0u64].pool.slots[0u64].kind == ParticleKind.ColdFeather
+            release_state(move lease)
+        } else { assert false }
+        on_shutdown()
+    }
+    let ext_spawns: Vec<marrow.SimClientParticle> = marrow.sim_spawned_client_particles(sim)
+    assert ext_spawns.len() == 3u64
+    assert ext_spawns[0u64].particle_hash == prim.id_hash_full("minecraft:heart")
+}
+
+test "sim_slime_filter_intercept_and_shutdown_clear" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    let _pe: ai.EntityId = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals(marrow.PLAYER_FLAG_ON_GROUND)))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.pos = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    })
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_client_tick()
+    }
+    let slot: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| {
+        s.active_mod_slot.to_u32()
+    })
+    let big_id: ai.EntityId = provide { marrow.SimHost(sim) } {
+        marrow.WorldWrite.spawn_entity(0u32, 0i32, marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 0.0f64 }, 1.0f32, 2.0f32, 16.0f32)
+    }
+    marrow.sim_set_entity_visual_meta(sim, big_id, marrow.EntityVisualMeta { variant_hash: 0u64, size: 4i32, flags: 0u32 })
+
+    let base_ip: marrow.InterceptedParticle = marrow.intercepted_particle_empty()
+    base_ip.particle_hash = prim.id_hash_full("minecraft:item_slime")
+    base_ip.source_type_hash = prim.id_hash_full("minecraft:slime")
+    base_ip.source_kind = marrow.PARTICLE_SRC_ENTITY_TICK
+    base_ip.pos = marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 0.0f64 }
+
+    let ip1: marrow.InterceptedParticle = base_ip; ip1.source_size = 1i32
+    let ip2: marrow.InterceptedParticle = base_ip; ip2.source_size = 2i32
+    let ip3: marrow.InterceptedParticle = base_ip; ip3.source_size = 0i32; ip3.source_entity = big_id
+    assert marrow.sim_push_intercepted_particle(sim, slot, ip1)
+    assert marrow.sim_push_intercepted_particle(sim, slot, ip2)
+    assert marrow.sim_push_intercepted_particle(sim, slot, ip3)
+
+    provide { marrow.SimHost(sim) } {
+        on_client_tick()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].slime_filter_active
+            assert sl[0u64].stats.slime == 3u64
+            assert sl[0u64].pool.slots[0u64].kind == ParticleKind.SmallSlimeBlob
+            assert sl[0u64].pool.slots[1u64].kind == ParticleKind.MediumSlimeBlob
+            assert sl[0u64].pool.slots[2u64].kind == ParticleKind.BigSlimeBlob
+            release_state(move lease)
+        } else { assert false }
+        on_shutdown()
+    }
+    let cleared: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| {
+        !s.client_vfx.filters.contains(slot)
+    })
+    assert cleared
+}
+
+test "sim_charged_creeper_baby_zombie_and_local_f5_armor" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    let _pe: ai.EntityId = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals(marrow.PLAYER_FLAG_ON_GROUND)))
+    sim_bind_entity_type(sim, 1u32, "minecraft:creeper")
+    sim_bind_entity_type(sim, 2u32, "minecraft:zombie")
+
+    let helm: marrow.StackHandle = marrow.StackHandle {
+        key: resource.key_from_bits(prim.id_hash_full("minecraft:diamond_helmet")),
+        amount: 1i64,
+        aux_val: 0u64,
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.pos = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+        s.camera_state.camera_type = marrow.CAMERA_TYPE_FIRST_PERSON
+        while s.players[0u64].inv.len() <= 39u64 {
+            s.players[0u64].inv.push(marrow.stack_handle_empty())
+        }
+        s.players[0u64].inv[39u64] = helm
+    })
+
+    let (creeper, baby_z): (ai.EntityId, ai.EntityId) = provide { marrow.SimHost(sim) } {
+        let c: ai.EntityId = marrow.WorldWrite.spawn_entity(1u32, 0i32, marrow.Vec3d { x: 3.0f64, y: 64.0f64, z: 0.0f64 }, 0.3f32, 1.7f32, 20.0f32)
+        let z: ai.EntityId = marrow.WorldWrite.spawn_entity(2u32, 0i32, marrow.Vec3d { x: -3.0f64, y: 64.0f64, z: 0.0f64 }, 0.15f32, 0.97f32, 20.0f32)
+        (c, z)
+    }
+    // Unpowered creeper + baby zombie with diamond helmet + local player in 1st person -> 0 sparks!
+    marrow.sim_set_entity_flags(sim, creeper, marrow.ENTITY_FLAG_LIVING)
+    marrow.sim_set_entity_flags(sim, baby_z, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_BABY)
+    marrow.sim_set_entity_item(sim, baby_z, marrow.ENTITY_ARMOR_HEAD, helm)
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        let t: u32 = 0u32
+        while t < 80u32 { on_client_tick(); t += 1u32 }
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].stats.charge == 0u64
+            assert sl[0u64].stats.sparkle_arm == 0u64
+            release_state(move lease)
+        } else { assert false }
+    }
+
+    // Power the creeper and switch local player to third-person -> both charge and armor sparkles fire!
+    marrow.sim_set_entity_flags(sim, creeper, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_POWERED)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.camera_state.camera_type = marrow.CAMERA_TYPE_THIRD_PERSON_BACK
+    })
+    provide { marrow.SimHost(sim) } {
+        let t: u32 = 0u32
+        while t < 120u32 { on_client_tick(); t += 1u32 }
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].stats.charge > 0u64
+            assert sl[0u64].stats.sparkle_arm > 0u64
+            release_state(move lease)
+        } else { assert false }
+        on_shutdown()
+    }
+}
+
+test "sim_screen_lifecycle_open_config_and_f3t_reload" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    provide { marrow.SimHost(sim) } { on_init() }
+
+    // OPEN_CONFIG for another mod is ignored.
+    let other_ev: marrow.ScreenLifecycleEvent = marrow.ScreenLifecycleEvent {
+        kind: marrow.SCREEN_EVENT_OPEN_CONFIG, screen_kind: marrow.SCREEN_KIND_TITLE,
+        flags: 0u32, width: 640u16, height: 360u16, class_hash: 0u64, parent_class_hash: 0u64,
+        target_mod_hash: prim.id_hash_full("other_mod"),
+    }
+    marrow.sim_set_screen_event(sim, .Some(other_ev))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.current_command_text = "other_mod"
+    })
+    provide { marrow.SimHost(sim) } {
+        on_screen_lifecycle()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert !sl[0u64].config_screen.open
+            release_state(move lease)
+        } else { assert false }
+    }
+
+    // OPEN_CONFIG for visuality on TitleScreen opens and stays open across on_client_tick.
+    let self_ev: marrow.ScreenLifecycleEvent = other_ev
+    self_ev.target_mod_hash = prim.id_hash_full(MOD_ID)
+    marrow.sim_set_screen_event(sim, .Some(self_ev))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.current_command_text = MOD_ID
+    })
+    provide { marrow.SimHost(sim) } {
+        on_screen_lifecycle()
+        on_client_tick()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].config_screen.open && sl[0u64].config_screen.opened_from_menu
+            release_state(move lease)
+        } else { assert false }
+    }
+
+    // Enter world, bump appearance_epoch (F3+T) -> atlas rebuilds with zero GPU texture leak.
+    let _pe: ai.EntityId = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals(marrow.PLAYER_FLAG_ON_GROUND)))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.appearance_epoch = 1u64
+    })
+    let first_tid: u32 = 0u32
+    provide { marrow.SimHost(sim) } {
+        on_client_tick()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            first_tid = ensure_atlas_uploaded(mut sl[0u64])
+            release_state(move lease)
+        }
+    }
+    assert first_tid != 0u32
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.appearance_epoch = 2u64
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_tick()
+        on_world_render_instanced()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].stats.reloads == 1u64
+            assert !sl[0u64].atlas_dirty
+            assert sl[0u64].atlas_tex_id != 0u32 && sl[0u64].atlas_tex_id != first_tid
+            release_state(move lease)
+        } else { assert false }
+    }
+    let live_tex: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| {
+        s.custom_tex_ids.len()
+    })
+    assert live_tex == 1u64
+    provide { marrow.SimHost(sim) } { on_shutdown() }
 }

@@ -826,6 +826,21 @@ pub fn ParticlePool.tick_live(
     }
 }
 
+/// Populates `block_light` and `sky_light` for non-fullbright particles in `slots[from..count]`
+/// so newly spawned particles render with accurate world lighting on their very first frame.
+pub fn ParticlePool.refresh_light_range(mut pool: ParticlePool, dim: i32, from: u64) needs { marrow.WorldRead } {
+    let i: u64 = from
+    while i < pool.count {
+        let p: ParticleSlot = pool.slots[i]
+        if p.alive && !particle_kind_is_fullbright(p.kind) {
+            let (bl, sl): (u8, u8) = marrow.WorldRead.light_at(dim, floor_i32(p.x), floor_i32(p.y), floor_i32(p.z))
+            pool.slots[i].block_light = if bl > 15u8 { 15u8 } else { bl }
+            pool.slots[i].sky_light = if sl > 15u8 { 15u8 } else { sl }
+        }
+        i += 1u64
+    }
+}
+
 /// Computes `LightEnv` from `WorldInfo` (or daytime Overworld defaults if absent).
 @budget(max_heap_allocs: 0)
 pub fn light_env_from_world(dim: i32, info_opt: Option<marrow.WorldInfo>) -> LightEnv {

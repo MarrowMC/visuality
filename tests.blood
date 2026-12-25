@@ -150,15 +150,39 @@ test "register_content_emits_all_13_particles_in_mcnt" {
         }
         assert def.lifetime_ticks > 0u16
         assert def.size > 0.0f32
+        assert (def.flags & content.PART_FLAG_TRANSLUCENT) != 0u32
         if kinds[i] == ParticleKind.Sparkle {
             assert (def.flags & content.PART_FLAG_FULLBRIGHT) != 0u32
         } else {
             assert (def.flags & content.PART_FLAG_FULLBRIGHT) == 0u32
         }
+        if kinds[i] == ParticleKind.WaterCircle {
+            assert (def.flags & content.PART_FLAG_FLAT_HORIZONTAL) != 0u32
+            assert (def.flags & content.PART_FLAG_BIOME_WATER_TINT) != 0u32
+            assert (def.flags & content.PART_FLAG_FADE_HALF) != 0u32
+            assert def.color_rgba == 0xFFFF_FFFFu32
+        }
+        if kinds[i] == ParticleKind.SmallSlimeBlob || kinds[i] == ParticleKind.MediumSlimeBlob || kinds[i] == ParticleKind.BigSlimeBlob {
+            assert (def.flags & content.PART_FLAG_RANDOM_SPRITE) != 0u32
+            assert (def.flags & content.PART_FLAG_FADE_HALF) != 0u32
+        }
         i += 1u64
     }
     assert content.particle_at(raw.view_of(), 13u32).is_none()
     assert particle_kind_from_id("minecraft:heart").is_none()
+
+    // Resource-pack override ID mapping covers all 36 atlas slots.
+    let si: u8 = 0u8
+    while si < 36u8 {
+        assert sprite_resource_id(si).starts_with("visuality:textures/particle/")
+        assert sprite_resource_id(si).ends_with(".png")
+        si += 1u8
+    }
+    assert sprite_resource_id(36u8) == ""
+    let listing: str = "minecraft:textures/particle/flame.png\t1\nvisuality:textures/particle/bone.png\t2\nvisuality:textures/particle/soul_0.png\t3\r\n"
+    assert find_sprite_stack_depth(listing, "visuality:textures/particle/bone.png") == 2u32
+    assert find_sprite_stack_depth(listing, "visuality:textures/particle/soul_0.png") == 3u32
+    assert find_sprite_stack_depth(listing, "visuality:textures/particle/emerald.png") == 0u32
 }
 
 test "sprite_sequences_match_upstream_particle_jsons" {

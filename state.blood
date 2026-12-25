@@ -10,10 +10,14 @@ pub struct LiveState {
     pub config: Config
     /// `true` once `config` has been loaded from `marrow.Save`.
     pub config_loaded: bool
-    /// Precomputed `xxh64` hashes for vanilla IDs and tags.
+    /// Precomputed `xxh64` hashes for vanilla IDs, tags, and registries.
     pub known: KnownHashes
     /// Compiled `HitParticleRegistry`, `ShinyArmorRegistry`, and `ShinyBlockRegistry`.
     pub regs: CompiledRegistries
+    /// Published `minecraft:particle_type` hashes for validating external `hitParticleEntries`.
+    pub known_particles: Vec<u64>
+    /// `true` once `minecraft:particle_type` registry IDs were loaded.
+    pub particles_reg_loaded: bool
     /// Direct-mapped cache of classified `block_state_id`s.
     pub block_cache: BlockStateCache
     /// `true` once vanilla `MTAG` tags have been observed (avoids stale negative cache hits).
@@ -22,25 +26,47 @@ pub struct LiveState {
     pub soul_sand_hash: u64
     /// Pre-allocated client-side particle pool and VFX staging buffers.
     pub pool: ParticlePool
+    /// Per-family cumulative spawn and reload counters.
+    pub stats: SpawnStats
     /// Per-entity `ticksDelay` cooldown tracker for `hitParticles`.
     pub hit_cooldowns: HitCooldownTable
     /// Pre-allocated entity-query scratch buffer (`MAX_QUERY_ENTITIES`).
     pub entity_buf: Vec<ai.EntityId>
+    /// Pre-allocated `WorldRead.client_damage_events` poll buffer (`64`).
+    pub dmg_buf: Vec<marrow.ClientDamageEvent>
+    /// Last consumed `ClientDamageEvent.seq` cursor.
+    pub last_dmg_seq: u64
+    /// Pre-allocated `Gpu.poll_intercepted_particles` buffer (`64`).
+    pub intercept_buf: Vec<marrow.InterceptedParticle>
+    /// Whether the `minecraft:item_slime` intercept filter is currently enabled on the host.
+    pub slime_filter_active: bool
+    /// Whether `slime_filter_active` has been pushed to the host in the current world session.
+    pub slime_filter_synced: bool
     /// Deterministic PRNG for spawns and particle physics.
     pub rng: JavaRandom
     /// Uploaded 128x128 RGBA8 atlas GPU texture handle (`0` until uploaded).
     pub atlas_tex_id: u32
+    /// `true` when an `F3+T` resource reload requested rebuilding the atlas texture.
+    pub atlas_dirty: bool
     /// `true` if `texture_upload_rgba8` failed so we avoid retrying every frame.
     pub atlas_upload_failed: bool
+    /// Last observed `WorldRead.appearance_epoch()` (detects `F3+T` resource reloads).
+    pub last_appearance_epoch: u64
+    /// `true` once `last_appearance_epoch` has been initialized in this world session.
+    pub appearance_epoch_seen: bool
     /// `true` while the local player was present on the previous client tick.
     pub in_world: bool
     /// Last active dimension ID (clears particles on dimension change).
     pub last_dim: i32
-    /// Cached `ui.mc_pause_screen` host flag (note: exact `Minecraft.isPaused()` awaits `GAP-VIS-01`).
+    /// Cached `ui.mc_pause_screen` host flag.
     pub pause_screen_open: bool
+    /// Cached `Minecraft.isPaused()` state (from `CAMERA_FLAG_PAUSED` / `HUD_BAR_FLAG_PAUSED`).
+    pub is_paused: bool
+    /// Frozen `partial_tick` captured when entering pause so particles do not jitter.
+    pub paused_partial_tick: f32
     /// Cached `LightEnv` refreshed on each client tick.
     pub light_env: LightEnv
-    /// Cached `ParticleStatus` (defaults to `.All` until `CLIENT_OPT_PARTICLES` lands in `GAP-VIS-01`).
+    /// Cached `Options.particles()` setting (from `Ui.client_option_int_get(CLIENT_OPT_PARTICLES)`).
     pub particle_status: ParticleStatus
     /// Monotonic client tick counter in the current world.
     pub world_ticks: u64
@@ -63,18 +89,31 @@ pub fn LiveState.new() -> LiveState {
         config_loaded: false
         known: KnownHashes.new()
         regs: move regs
+        known_particles: Vec.new<u64>()
+        particles_reg_loaded: false
         block_cache: BlockStateCache.new()
         tags_ready: false
         soul_sand_hash: prim.id_hash_full("minecraft:soul_sand")
         pool: ParticlePool.new()
+        stats: SpawnStats.zero()
         hit_cooldowns: HitCooldownTable.new()
         entity_buf: Vec.filled<ai.EntityId>(MAX_QUERY_ENTITIES, ai.ENTITY_NULL)
+        dmg_buf: Vec.filled<marrow.ClientDamageEvent>(marrow.CLIENT_DMG_POLL_MAX, marrow.client_damage_event_empty())
+        last_dmg_seq: 0u64
+        intercept_buf: Vec.filled<marrow.InterceptedParticle>(marrow.INTERCEPT_POLL_MAX, marrow.intercepted_particle_empty())
+        slime_filter_active: false
+        slime_filter_synced: false
         rng: JavaRandom.from_seed(0x5649_5355_414C_4954u64)
         atlas_tex_id: 0u32
+        atlas_dirty: false
         atlas_upload_failed: false
+        last_appearance_epoch: 0u64
+        appearance_epoch_seen: false
         in_world: false
         last_dim: 0i32
         pause_screen_open: false
+        is_paused: false
+        paused_partial_tick: 0.0f32
         light_env: LightEnv { dim: 0i32, sky_factor: 1.0f32 }
         particle_status: .All
         world_ticks: 0u64
@@ -97,8 +136,14 @@ pub fn LiveState.reset_session(mut st: LiveState) {
     st.hit_cooldowns.clear()
     st.block_cache.invalidate()
     st.tags_ready = false
+    st.last_dmg_seq = 0u64
+    st.slime_filter_active = false
+    st.slime_filter_synced = false
+    st.appearance_epoch_seen = false
     st.in_world = false
     st.last_dim = 0i32
+    st.is_paused = false
+    st.paused_partial_tick = 0.0f32
     st.world_ticks = 0u64
     st.config_screen.reset()
 }
